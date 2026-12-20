@@ -136,8 +136,14 @@ _MARGIN: int = 10
 _BG_COLOR_RGBA = (26, 26, 26, 255)
 _TRIM_TOLERANCE: int = 5
 _RESIZE_DEBOUNCE: float = _env_float("DPG_HTML_RESIZE_DEBOUNCE", 0.4, minimum=0.05, maximum=5.0)
-_OVERSCAN: int = 20 if os.name == "nt" else 0
 _MAX_RENDER_W: int = _env_int("DPG_HTML_MAX_RENDER_W", 4000, minimum=200, maximum=8000)
+_MIN_CHROME_W: int = min(500, _MAX_RENDER_W)
+"""Narrowest page Chrome is asked to lay out.
+
+Full Chrome in ``--headless=new`` never lays a page out narrower than about
+500 px, even when the window is smaller, and the screenshot is cut at the
+window edge. Narrower panes get a render at this width, scaled down to fit.
+"""
 _MAX_HTML_BYTES: int = _env_int("DPG_HTML_MAX_BYTES", 2 * 1024 * 1024, minimum=4096, maximum=16 * 1024 * 1024)
 """Reject HTML/Markdown sources larger than this before spawning Chrome."""
 _MAX_TEXTURE_PIXELS: int = _MAX_RENDER_W * _RENDER_H
@@ -253,7 +259,7 @@ def _chrome_custom_flags(
     is almost always connection-refused, so subresource loads fail fast.
     ``--proxy-bypass-list=<-loopback>`` disables Chrome's default exclusion
     of localhost, so loopback HTTP also hits that dead proxy. ``file://``
-    is not an HTTP proxy hop (html2image writes a temp HTML file).
+    is not an HTTP proxy hop (the page itself is a temporary HTML file).
 
     ``DPG_CHROME_NO_SANDBOX=1`` adds container flags (``--no-sandbox``,
     ``--no-zygote``, …) for CI where the sandbox cannot start. Not the
@@ -603,19 +609,170 @@ def _decode_html_bytes(raw: bytes) -> str:
     return raw.decode("utf-8-sig", errors="replace")
 
 
-def _sanitize_html_fragment(html: str) -> str:
-    """Sanitize an untrusted HTML fragment using an HTML5 parser allow-list."""
+# ── Sanitizer cost limits ──────────────────────────────────────
+#
+# bleach parses with html5lib, which is not linear on hostile input: most
+# tags scan the stack of open elements, every new block re-creates the
+# formatting elements still open (``<p><b id=1>x<p><b id=2>x...`` grows the
+# tree quadratically), text is appended by copying the whole text node, and
+# content misplaced in a ``<table>`` is inserted by scanning all of the
+# table's siblings. A few hundred KiB can keep the single preview worker busy
+# for minutes. The counts are checked before parsing; depth, element count,
+# text copying and sibling scans are metered while html5lib builds the tree,
+# and the parse stops as soon as one is exceeded. Typical Markdown and Word
+# output stays far below every limit.
+
+_MAX_HTML_TAGS: int = 20_000
+"""Most ``<`` characters (tags, comments, a bare ``<``) in a safe preview."""
+_MAX_HTML_CHAR_REFS: int = 100_000
+"""Most ``&`` characters (character references) in a safe preview."""
+_MAX_HTML_DEPTH: int = 256
+"""Deepest element nesting the sanitizer builds."""
+_MAX_HTML_ELEMENTS: int = 20_000
+"""Most elements the sanitizer's parser creates, re-created ones included."""
+_MAX_HTML_TEXT_COPY: int = 1 << 31
+"""Most characters html5lib may copy while appending to text nodes."""
+_MAX_HTML_SIBLING_SCAN: int = 25_000_000
+"""Most siblings html5lib may scan to place content misplaced in tables."""
+
+
+class _HtmlTooComplex(ValueError):
+    """Safe-mode HTML exceeds a sanitizer cost limit."""
+
+
+def _check_markup_counts(html: str) -> None:
+    """Reject markup with too many tags or character references (linear)."""
+    if html.count("<") > _MAX_HTML_TAGS:
+        raise _HtmlTooComplex(f"more than {_MAX_HTML_TAGS} tags")
+    if html.count("&") > _MAX_HTML_CHAR_REFS:
+        raise _HtmlTooComplex(f"more than {_MAX_HTML_CHAR_REFS} character references")
+
+
+_linear_walker_cls: Any = None
+
+
+def _linear_tree_walker() -> Any:
+    """Return bleach's etree tree walker with linear parent lookups (cached).
+
+    html5lib's ``getParentNode`` finds an element's position by copying and
+    scanning its parent's children, so walking a wide tree (thousands of
+    paragraphs that each hold a ``<b>``) is quadratic. This subclass keeps
+    each ancestor's position on its own stack and yields the same tokens.
+    """
+    global _linear_walker_cls
+    if _linear_walker_cls is not None:
+        return _linear_walker_cls
     bleach = require_optional(_bleach, "bleach")
-    return str(
-        bleach.clean(
-            html,
-            tags=_SAFE_HTML_TAGS,
-            attributes=_allow_safe_attribute,
-            protocols=frozenset({"data"}),
-            strip=True,
-            strip_comments=True,
-        )
+    base = bleach.html5lib_shim.getTreeWalker("etree")
+
+    class _LinearEtreeWalker(base):  # type: ignore[misc,valid-type]
+        # A node is (element, index in parent, ancestors, flag) like in
+        # html5lib, but ancestors holds (element, index in parent) pairs.
+
+        def getFirstChild(self, node: Any) -> Any:
+            if isinstance(node, tuple):
+                element, key, parents, flag = node
+            else:
+                element, key, parents, flag = node, None, [], None
+            if flag in ("text", "tail"):
+                return None
+            if element.text:
+                return element, key, parents, "text"
+            if len(element):
+                parents.append((element, key))
+                return element[0], 0, parents, None
+            return None
+
+        def getNextSibling(self, node: Any) -> Any:
+            if not isinstance(node, tuple):
+                return None
+            element, key, parents, flag = node
+            if flag == "text":
+                if len(element):
+                    parents.append((element, key))
+                    return element[0], 0, parents, None
+                return None
+            if element.tail and flag != "tail":
+                return element, key, parents, "tail"
+            container = parents[-1][0]
+            if key < len(container) - 1:
+                return container[key + 1], key + 1, parents, None
+            return None
+
+        def getParentNode(self, node: Any) -> Any:
+            if not isinstance(node, tuple):
+                return None
+            element, key, parents, flag = node
+            if flag == "text":
+                if not parents:
+                    return element
+                return element, key, parents, None
+            parent, parent_key = parents.pop()
+            if not parents:
+                return parent
+            return parent, parent_key, parents, None
+
+    _linear_walker_cls = _LinearEtreeWalker
+    return _LinearEtreeWalker
+
+
+def _metered_cleaner() -> Any:
+    """Return a bleach ``Cleaner`` whose parse stops at the cost limits."""
+    bleach = require_optional(_bleach, "bleach")
+    cleaner = bleach.sanitizer.Cleaner(
+        tags=_SAFE_HTML_TAGS,
+        attributes=_allow_safe_attribute,
+        protocols=frozenset({"data"}),
+        strip=True,
+        strip_comments=True,
     )
+    cleaner.walker = _linear_tree_walker()
+    tree = cleaner.parser.tree
+    counts = [0, 0, 0]  # elements created, text characters copied, siblings scanned
+
+    def scan_siblings(count: int) -> None:
+        counts[2] += count
+        if counts[2] > _MAX_HTML_SIBLING_SCAN:
+            raise _HtmlTooComplex("too much content misplaced in tables")
+
+    class _MeteredElement(type(tree).elementClass):  # type: ignore[misc]
+        def __init__(self, name: str, namespace: str | None = None) -> None:
+            counts[0] += 1
+            if counts[0] > _MAX_HTML_ELEMENTS:
+                raise _HtmlTooComplex(f"more than {_MAX_HTML_ELEMENTS} elements")
+            if len(tree.openElements) >= _MAX_HTML_DEPTH:
+                raise _HtmlTooComplex(f"nested deeper than {_MAX_HTML_DEPTH} elements")
+            super().__init__(name, namespace)
+
+        def insertBefore(self, node: Any, refNode: Any) -> None:
+            scan_siblings(len(self._element))
+            super().insertBefore(node, refNode)
+
+        def insertText(self, data: str, insertBefore: Any = None) -> None:
+            # Mirrors html5lib: the new text is appended to this string.
+            node = self._element
+            if insertBefore is None:
+                current = node[-1].tail if len(node) else node.text
+            else:
+                scan_siblings(len(node))
+                index = list(node).index(insertBefore._element)
+                current = node[index - 1].tail if index > 0 else node.text
+            counts[1] += len(current or "")
+            if counts[1] > _MAX_HTML_TEXT_COPY:
+                raise _HtmlTooComplex("text is split into too many pieces")
+            super().insertText(data, insertBefore)
+
+    tree.elementClass = _MeteredElement
+    return cleaner
+
+
+def _sanitize_html_fragment(html: str) -> str:
+    """Sanitize an untrusted HTML fragment using an HTML5 parser allow-list.
+
+    Raises :class:`_HtmlTooComplex` when the markup exceeds a cost limit.
+    """
+    _check_markup_counts(html)
+    return str(_metered_cleaner().clean(html))
 
 
 def _prepare_safe_document(html: str, *, css: str = "", wrapper_class: str = "safe-wrapper") -> str:
@@ -789,6 +946,7 @@ class _ChromeSession:
     hti: Any
     temp_dir: Any
     output_path: str
+    input_path: str
 
     def cleanup(self) -> None:
         name = getattr(self.temp_dir, "name", "") or ""
@@ -861,6 +1019,9 @@ def prepare_html_file(path: str, *, trusted: bool = False) -> PreparedHTML:
             html_content = _inject_helpers(raw_html, base_href=base_href)
         else:
             html_content = _prepare_safe_document(raw_html)
+    except _HtmlTooComplex as exc:
+        _log.info("Skipping safe HTML preview of %s: %s", path, exc)
+        return PreparedHTML(None, path=path, error="File too complex for preview")
     except Exception:
         _log.exception("Preparing HTML preview failed")
         return PreparedHTML(None, path=path, error="Cannot prepare safe HTML preview")
@@ -877,6 +1038,9 @@ def prepare_html_string(html_content: str, *, css: str = "", wrapper_class: str 
         return PreparedHTML(None, error="Content too large for preview")
     try:
         prepared = _prepare_safe_document(html_content, css=css, wrapper_class=wrapper_class)
+    except _HtmlTooComplex as exc:
+        _log.info("Skipping generated HTML preview: %s", exc)
+        return PreparedHTML(None, error="Content too complex for preview")
     except Exception:
         _log.exception("Preparing generated HTML preview failed")
         return PreparedHTML(None, error="Cannot prepare safe HTML preview")
@@ -1044,7 +1208,7 @@ class HTMLRenderer:
         except Exception:
             temp_dir.cleanup()
             raise
-        return _ChromeSession(hti=hti, temp_dir=temp_dir, output_path=output_dir)
+        return _ChromeSession(hti=hti, temp_dir=temp_dir, output_path=output_dir, input_path=input_dir)
 
     def _arm_poll(self) -> None:
         """Register this renderer for polling from the DPG thread."""
@@ -1311,24 +1475,40 @@ class HTMLRenderer:
         height: int,
         generation: int,
     ) -> Any:
-        """Take a Chrome Headless screenshot with overscan compensation.
+        """Screenshot *html_content* exactly as written, *width* x *height* px.
 
-        Renders +20px wider to mask the Windows OS scrollbar reservation
-        artifact, then crops the extra width.
+        ``Html2Image.screenshot(html_str=...)`` wraps a string in its own
+        ``<html><head>...</head><body>`` template, which moves our doctype
+        and CSP ``<meta>`` into ``<body>``, where Chrome ignores the policy
+        and renders in quirks mode. So the document is written to the
+        session's input folder unchanged and Chrome loads that file. A UTF-8
+        byte order mark comes first: the text is re-encoded as UTF-8, and the
+        mark outranks any ``<meta charset>`` left in a trusted page.
+
+        ``--hide-scrollbars`` leaves no scrollbar strip, so the window is the
+        requested size; the crop only guards against a larger PNG.
         """
-        temp_name = f"dpg_html_{uuid.uuid4().hex[:12]}.png"
-        target_path = os.path.join(session.output_path, temp_name)
+        stem = f"dpg_html_{uuid.uuid4().hex[:12]}"
+        page_name = f"{stem}.html"
+        image_name = f"{stem}.png"
+        page_path = os.path.join(session.input_path, page_name)
+        target_path = os.path.join(session.output_path, image_name)
         _chrome_owner.renderer = self
         _chrome_owner.generation = generation
         try:
-            session.hti.screenshot(
-                html_str=html_content,
-                save_as=temp_name,
-                size=(width + _OVERSCAN, height),
+            session.hti.load_str("\ufeff" + html_content, as_filename=page_name)
+            session.hti.screenshot_loaded_file(
+                file=page_name,
+                output_file=image_name,
+                size=(width, height),
             )
         finally:
             _chrome_owner.renderer = None
             _chrome_owner.generation = None
+            try:
+                os.remove(page_path)
+            except OSError:
+                pass
         if not os.path.exists(target_path):
             raise RuntimeError("Chrome did not create the requested screenshot")
         pil = require_optional(_PILImage, "Pillow")
@@ -1367,7 +1547,9 @@ class HTMLRenderer:
     def _render_worker(self, content_w: int, gen: int, html_content: str, trusted: bool) -> None:
         """Render with Chrome/Pillow/numpy and queue a DPG-free result."""
         t0 = time.perf_counter()
-        chrome_w = max(content_w, 100)
+        # Chrome lays out at least _MIN_CHROME_W wide; _get_scaled_doc below
+        # fits the (possibly wider) render to the pane.
+        chrome_w = max(content_w, _MIN_CHROME_W)
         session: _ChromeSession | None = None
         global _active_render_workers
         with _active_render_lock:
