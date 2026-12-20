@@ -342,9 +342,12 @@ default.
   200 largest members.
 - **Subfolder search** indexes up to 8 levels and 50,000 entries and shows at
   most 500 results.
-- **Files opened inside an archive** are extracted to a session temp folder
-  (members larger than 512 MiB are refused) and deleted when the last
-  `FileDialog` is destroyed.
+- **Files opened inside an archive** are extracted to a session temp folder,
+  each into its own subfolder, and deleted when the last `FileDialog` is
+  destroyed. Members larger than 512 MiB are refused, as are members of a
+  solid 7z block with more than 512 MiB stored before them. Members stored
+  under an absolute, drive or UNC path (`/x`, `C:x`, `//host/share/x`) are
+  neither listed nor extracted.
 - **Drag and drop** moves one row at a time, also when several rows are
   selected. Files inside an archive cannot be dragged.
 - **Non-ASCII filenames** need a font with the right glyphs; see
