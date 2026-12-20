@@ -132,13 +132,26 @@ class TestSidebarDrivePoll:
         assert FileDialog._sidebar_poll_targets == [dialog]
         assert FileDialog._sidebar_poll_armed is True
 
-    def test_arm_is_a_no_op_when_already_scheduled(self):
+    def test_arm_registers_nothing_new_while_a_frame_is_ahead(self):
+        dialog = FileDialog.__new__(FileDialog)
+        dialog._destroyed = False
+        with patch("dpg_navigator._dialog.dpg") as mock_dpg:
+            mock_dpg.get_frame_count.return_value = 4
+            dialog._arm_sidebar_drive_poll()
+            dialog._arm_sidebar_drive_poll()
+        mock_dpg.set_frame_callback.assert_called_once()
+        assert dialog in FileDialog._sidebar_poll_targets
+
+    def test_arm_does_not_trust_the_armed_flag(self):
+        """The flag can claim a poll is coming when the host application's
+        own ``set_frame_callback`` replaced it; the helper decides."""
         dialog = FileDialog.__new__(FileDialog)
         dialog._destroyed = False
         FileDialog._sidebar_poll_armed = True
         with patch("dpg_navigator._dialog.dpg") as mock_dpg:
+            mock_dpg.get_frame_count.return_value = 4
             dialog._arm_sidebar_drive_poll()
-        mock_dpg.set_frame_callback.assert_not_called()
+        mock_dpg.set_frame_callback.assert_called_once()
         assert dialog in FileDialog._sidebar_poll_targets
 
 

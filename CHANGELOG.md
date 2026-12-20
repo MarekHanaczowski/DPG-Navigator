@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- `FileDialog.show()` after `destroy()` raises
+  `RuntimeError("FileDialog has been destroyed")` instead of DearPyGui's
+  "Item not found" error; `hide()` after `destroy()` does nothing.
+- Use as a context manager (`with FileDialog(...) as fd:`, which calls
+  `destroy()` on exit) is part of the documented public API. The README
+  states that `destroy()` must run before `dpg.destroy_context()`.
+
 ### Fixed
 
 - Members of one archive no longer overwrite each other when extracted. All
@@ -21,6 +30,19 @@ All notable changes to this project will be documented in this file.
   the right-hand part of the text. Chrome lays a page out at least 500 px
   wide, so a narrower pane now gets a 500 px render scaled down to fit. The
   20 px Windows overscan crop, which cut real content, is gone.
+- The dialog no longer freezes when the host application registers its own
+  `dpg.set_frame_callback` for the frame the dialog's update pump had armed
+  (for example `dpg.set_frame_callback(1, on_startup)` after creating the
+  dialog). DearPyGui keeps one callback per frame, so the pump stopped, and
+  listings, search results, row slices, folder sizes and background previews
+  were never applied after the first navigation. The pump no longer trusts
+  its "armed" flag, and the dialog window re-arms it on every frame it is
+  visible (`item_visible_handler`). The HTML preview poll recovers the same
+  way.
+- A worker left running by a timed-out `JobManager` shutdown (a slow job
+  while the last dialog closes) no longer swallows the stop signals of the
+  next worker pool. Before, each later `destroy()` blocked for 2 s and left
+  one more worker thread alive per create/destroy cycle.
 
 ### Security
 
