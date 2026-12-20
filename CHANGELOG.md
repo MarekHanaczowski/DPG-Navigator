@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Raised the minimum `openpyxl` to 3.0.6. Older releases use `numpy.float`,
+  which numpy 1.24 (the declared minimum) removed, so with numpy installed
+  `import openpyxl` failed and Excel previews were silently unavailable.
+
 ### Fixed
 
 - PowerPoint preview decodes each distinct picture once and stays within a
