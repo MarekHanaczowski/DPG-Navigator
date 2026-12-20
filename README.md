@@ -270,16 +270,24 @@ change.
 
 HTML, Markdown and Word (through mammoth) previews are rendered by headless
 Chrome to an image. Each render gets a fresh temporary profile and output
-folder, which are removed afterwards.
+folder, which are removed afterwards. Chrome lays a page out at least 500 px
+wide; in a narrower preview pane the image is scaled down to fit.
 
 **Safe mode (default).** Before Chrome sees the page:
 
 - the HTML is parsed against a structural allow-list (`bleach`). Scripts,
   event-handler attributes, `javascript:` URLs, forms, frames and author CSS
   are removed;
+- documents too costly to sanitize show "too complex for preview" instead:
+  more than 20,000 tags, 100,000 character references or 20,000 elements,
+  nesting deeper than 256 levels, or text and table content split so finely
+  that parsing would stall;
 - local and network URLs are removed; only verified embedded `data:image`
   rasters (up to 512 KiB each) are kept;
-- the page is wrapped in a Content-Security-Policy with `script-src 'none'`;
+- the page starts with a Content-Security-Policy in its `<head>`
+  (`default-src 'none'`, `script-src 'none'`, images only from `data:`), so
+  Chrome blocks scripts and resource loads even if one got past the
+  sanitizer;
 - Chrome sends all traffic, including loopback HTTP, to a dead proxy, so a
   leftover reference cannot reach the network.
 
