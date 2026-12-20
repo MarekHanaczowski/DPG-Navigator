@@ -13,20 +13,23 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from dpg_navigator._filesystem import (
+    ARCHIVE_FOLDER_ERROR,
     INDEX_SCAN_DEPTH,
     MAX_SCAN_DEPTH,
     DirectoryIndex,
     DirectoryLister,
+    SelectionOutcome,
     _name_error,
     build_selection_list,
     is_archive_virtual_path,
     is_within_directory,
     resolve_archive_selection,
+    resolve_selection,
     split_archive_path,
     typed_name_error,
     validate_folder_name,
 )
-from dpg_navigator._types import FileEntry
+from dpg_navigator._types import DialogMode, FileEntry
 
 # ── format_size ─────────────────────────────────────────────────
 
@@ -1346,6 +1349,166 @@ class TestResolveArchiveSelection:
                 assert handle.read() == "zip"
         finally:
             DirectoryLister.cleanup_temp_files()
+
+
+@pytest.fixture
+def picker_tree(tmp_path):
+    """``a.txt``, ``sub/`` with ``b.txt``, and ``pack.zip`` (``docs/c.txt``, ``top.txt``)."""
+    (tmp_path / "a.txt").write_text("a")
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "b.txt").write_text("b")
+    with zipfile.ZipFile(tmp_path / "pack.zip", "w") as zf:
+        zf.writestr("docs/c.txt", "c")
+        zf.writestr("top.txt", "t")
+    return tmp_path
+
+
+_FILES = DialogMode.OPEN_FILES
+_DIRS = DialogMode.OPEN_DIRS
+
+
+class TestResolveSelectionOpenFiles:
+    """OPEN_FILES returns existing files only; a typed folder is opened instead."""
+
+    def test_selection_is_returned_and_wins_over_typed_name(self, picker_tree):
+        a, b = str(picker_tree / "a.txt"), str(picker_tree / "sub" / "b.txt")
+        outcome = resolve_selection([a, b], "ignored.txt", str(picker_tree), _FILES)
+        assert outcome == SelectionOutcome(paths=(a, b))
+
+    def test_selected_file_deleted_since_listing_is_reported(self, picker_tree):
+        gone = str(picker_tree / "gone.txt")
+        outcome = resolve_selection([gone], "", str(picker_tree), _FILES)
+        assert outcome.paths == ()
+        assert outcome.error == ("File not found", f"'{gone}' does not exist.")
+
+    def test_selected_folder_is_rejected(self, picker_tree):
+        sub = str(picker_tree / "sub")
+        outcome = resolve_selection([sub], "", str(picker_tree), _FILES)
+        assert outcome.paths == ()
+        assert outcome.error == ("Not a file", f"'{sub}' is not a file.")
+
+    def test_selected_archive_member_is_left_for_extraction(self, picker_tree):
+        member = f"{picker_tree / 'pack.zip'}|/docs/c.txt"
+        assert resolve_selection([member], "", str(picker_tree), _FILES) == SelectionOutcome(paths=(member,))
+
+    def test_typed_existing_name_is_returned(self, picker_tree):
+        outcome = resolve_selection([], "  a.txt ", str(picker_tree), _FILES)
+        assert outcome == SelectionOutcome(paths=(os.path.join(str(picker_tree), "a.txt"),))
+
+    def test_typed_missing_name_is_reported(self, picker_tree):
+        outcome = resolve_selection([], "new.txt", str(picker_tree), _FILES)
+        missing = os.path.join(str(picker_tree), "new.txt")
+        assert outcome.paths == ()
+        assert outcome.error == ("File not found", f"'{missing}' does not exist.")
+
+    def test_typed_folder_name_is_opened(self, picker_tree):
+        outcome = resolve_selection([], "sub", str(picker_tree), _FILES)
+        assert outcome == SelectionOutcome(navigate_to=os.path.join(str(picker_tree), "sub"))
+
+    def test_typed_absolute_file_is_normalized_and_returned(self, picker_tree):
+        typed = f"{picker_tree}{os.sep}sub{os.sep}..{os.sep}a.txt"
+        outcome = resolve_selection([], typed, str(picker_tree / "sub"), _FILES)
+        assert outcome == SelectionOutcome(paths=(os.path.normpath(str(picker_tree / "a.txt")),))
+
+    def test_typed_absolute_folder_is_opened(self, picker_tree):
+        outcome = resolve_selection([], str(picker_tree / "sub"), str(picker_tree), _FILES)
+        assert outcome == SelectionOutcome(navigate_to=str(picker_tree / "sub"))
+
+    def test_typed_absolute_missing_path_is_reported(self, picker_tree):
+        missing = str(picker_tree / "nowhere" / "x.txt")
+        outcome = resolve_selection([], missing, str(picker_tree), _FILES)
+        assert outcome.error == ("File not found", f"'{missing}' does not exist.")
+
+    def test_invalid_typed_name_keeps_the_existing_validation(self, picker_tree):
+        outcome = resolve_selection([], f"sub{os.sep}b.txt", str(picker_tree), _FILES)
+        assert outcome.paths == ()
+        assert outcome.error is not None
+        assert outcome.error[0] == "Invalid file name"
+        assert "path separator" in outcome.error[1]
+
+    @pytest.mark.parametrize("typed", ["", "   "])
+    def test_nothing_selected_or_typed_returns_nothing(self, picker_tree, typed):
+        assert resolve_selection([], typed, str(picker_tree), _FILES) == SelectionOutcome()
+
+    def test_typed_name_inside_an_archive_folder(self, picker_tree):
+        archive = str(picker_tree / "pack.zip")
+        current = f"{archive}|/docs"
+        assert resolve_selection([], "c.txt", current, _FILES) == SelectionOutcome(paths=(f"{archive}|/docs/c.txt",))
+        missing = resolve_selection([], "zzz.txt", current, _FILES)
+        assert missing.error == ("File not found", f"'{archive}|/docs/zzz.txt' does not exist.")
+
+    def test_typed_folder_inside_an_archive_is_opened(self, picker_tree):
+        archive = str(picker_tree / "pack.zip")
+        outcome = resolve_selection([], "docs", f"{archive}|/", _FILES)
+        assert outcome == SelectionOutcome(navigate_to=f"{archive}|/docs")
+
+    def test_typed_absolute_archive_paths(self, picker_tree):
+        archive = str(picker_tree / "pack.zip")
+        assert resolve_selection([], f"{archive}|/top.txt", str(picker_tree), _FILES) == SelectionOutcome(
+            paths=(f"{archive}|/top.txt",)
+        )
+        assert resolve_selection([], f"{archive}|/", str(picker_tree), _FILES) == SelectionOutcome(
+            navigate_to=f"{archive}|/"
+        )
+        missing_archive = f"{picker_tree / 'none.zip'}|/top.txt"
+        assert resolve_selection([], missing_archive, str(picker_tree), _FILES).error is not None
+
+
+class TestResolveSelectionOpenDirs:
+    """OPEN_DIRS returns existing local folders only; nothing selected means the current one."""
+
+    def test_nothing_selected_returns_current_folder(self, picker_tree):
+        outcome = resolve_selection([], "", str(picker_tree), _DIRS)
+        assert outcome == SelectionOutcome(paths=(str(picker_tree),))
+
+    def test_current_folder_gone_is_reported(self, picker_tree):
+        gone = str(picker_tree / "gone")
+        outcome = resolve_selection([], "", gone, _DIRS)
+        assert outcome.error == ("Folder not found", f"'{gone}' does not exist.")
+
+    def test_selected_folders_are_returned(self, picker_tree):
+        sub = str(picker_tree / "sub")
+        assert resolve_selection([sub], "", str(picker_tree), _DIRS) == SelectionOutcome(paths=(sub,))
+
+    def test_selected_file_is_rejected(self, picker_tree):
+        a = str(picker_tree / "a.txt")
+        assert resolve_selection([a], "", str(picker_tree), _DIRS).error == ("Not a folder", f"'{a}' is not a folder.")
+
+    def test_typed_folder_is_returned(self, picker_tree):
+        outcome = resolve_selection([], "sub", str(picker_tree), _DIRS)
+        assert outcome == SelectionOutcome(paths=(os.path.join(str(picker_tree), "sub"),))
+
+    def test_typed_file_or_missing_name_is_reported(self, picker_tree):
+        a = os.path.join(str(picker_tree), "a.txt")
+        assert resolve_selection([], "a.txt", str(picker_tree), _DIRS).error == (
+            "Not a folder",
+            f"'{a}' is not a folder.",
+        )
+        missing = os.path.join(str(picker_tree), "nope")
+        assert resolve_selection([], "nope", str(picker_tree), _DIRS).error == (
+            "Folder not found",
+            f"'{missing}' does not exist.",
+        )
+
+    @pytest.mark.parametrize(
+        ("selected", "typed", "current"),
+        [
+            pytest.param([], "", "{zip}|/docs", id="nothing-selected"),
+            pytest.param(["{zip}|/docs"], "", "{zip}|/", id="selected"),
+            pytest.param([], "docs", "{zip}|/", id="typed"),
+            pytest.param([], "{zip}|/docs", "{root}", id="typed-absolute"),
+        ],
+    )
+    def test_folders_inside_an_archive_cannot_be_returned(self, picker_tree, selected, typed, current):
+        values = {"zip": str(picker_tree / "pack.zip"), "root": str(picker_tree)}
+        outcome = resolve_selection(
+            [path.format(**values) for path in selected],
+            typed.format(**values),
+            current.format(**values),
+            _DIRS,
+        )
+        assert outcome == SelectionOutcome(error=ARCHIVE_FOLDER_ERROR)
+        assert outcome.error == ("Not supported", "Folders inside an archive cannot be selected.")
 
 
 class TestPolishCharacters:

@@ -512,3 +512,61 @@ class TestPipeInFolderBeforeArchive:
 
         logic.go_up()
         assert logic.state.current_dir == f"{archive_path}|/"
+
+
+class TestNavigatedCallback:
+    """``navigated_cb`` fires once per successful navigation, of every kind.
+
+    ``FileDialog`` empties its file-name field there, so a name chosen in one
+    folder is never returned joined to another.
+    """
+
+    @staticmethod
+    def _logic(root: str) -> tuple[DialogLogic, list[str], list[tuple[str, str]]]:
+        logic, _listings, errors, _ = _make_logic(root)
+        seen: list[str] = []
+        logic.navigated = seen.append
+        return logic, seen, errors
+
+    def test_local_folder_parent_and_back(self, tmp_path):
+        sub = tmp_path / "sub"
+        sub.mkdir()
+        logic, seen, _ = self._logic(str(tmp_path))
+
+        logic.navigate_to(str(sub))
+        logic.go_up()
+        logic.go_back()
+
+        assert seen == [os.path.normpath(str(sub)), str(tmp_path), os.path.normpath(str(sub))]
+
+    def test_archive_enter_and_leave(self, tmp_path):
+        archive_path = _zip_with_nested_docs(tmp_path)
+        logic, seen, _ = self._logic(str(tmp_path))
+
+        logic.navigate_to(f"{archive_path}|/docs")
+        logic.go_up()
+
+        assert seen == [f"{archive_path}|/docs", f"{archive_path}|/"]
+
+    def test_failed_navigation_is_not_reported(self, tmp_path):
+        logic, seen, errors = self._logic(str(tmp_path))
+
+        logic.navigate_to(str(tmp_path / "missing"))
+        logic.navigate_to(f"{tmp_path / 'missing.zip'}|/")
+
+        assert seen == []
+        assert len(errors) == 2
+
+    def test_constructor_keyword(self, tmp_path):
+        seen: list[str] = []
+        logic = DialogLogic(
+            state=DialogState(current_dir=str(tmp_path)),
+            config=DialogConfig(search_subfolders=False),
+            refresh_ui_cb=lambda *_args: None,
+            show_error_cb=lambda *_args: None,
+            update_path_input_cb=lambda _path: None,
+            update_size_cell_cb=lambda *_args: None,
+            navigated_cb=seen.append,
+        )
+        logic.navigate_to(str(tmp_path))
+        assert seen == [str(tmp_path)]

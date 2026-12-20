@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from dpg_navigator._types import (
+    _BOOL_FIELDS,
     DEFAULT_FILTER_LIST,
     DialogConfig,
     DialogMode,
@@ -225,6 +226,42 @@ class TestDialogConfig:
     def test_rejects_non_enum_mode(self):
         with pytest.raises(TypeError, match="DialogMode"):
             DialogConfig(mode="open")  # type: ignore[arg-type]
+
+
+_BOOL_FIELD_NAMES = (
+    "show_dir_size",
+    "allow_drag",
+    "multi_selection",
+    "show_shortcuts",
+    "no_resize",
+    "modal",
+    "show_hidden",
+    "show_preview",
+    "trusted_html_preview",
+    "search_subfolders",
+)
+
+
+class TestDialogConfigBoolFields:
+    """A non-bool such as ``"false"`` is truthy and would turn the option on."""
+
+    def test_every_bool_field_is_validated(self):
+        assert set(_BOOL_FIELDS) == set(_BOOL_FIELD_NAMES)
+
+    @pytest.mark.parametrize("name", _BOOL_FIELD_NAMES)
+    @pytest.mark.parametrize("value", ["false", "True", "", 0, 1, None, 1.0, [True]])
+    def test_rejects_non_bool(self, name, value):
+        with pytest.raises(TypeError, match=f"^{name} must be a bool$"):
+            DialogConfig(**{name: value})
+
+    @pytest.mark.parametrize("name", _BOOL_FIELD_NAMES)
+    @pytest.mark.parametrize("value", [True, False])
+    def test_accepts_bool(self, name, value):
+        assert getattr(DialogConfig(**{name: value}), name) is value
+
+    def test_string_false_does_not_enable_trusted_html(self):
+        with pytest.raises(TypeError, match="trusted_html_preview"):
+            DialogConfig(trusted_html_preview="false")  # type: ignore[arg-type]
 
 
 # ── DEFAULT_FILTER_LIST ─────────────────────────────────────────

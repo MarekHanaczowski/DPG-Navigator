@@ -71,6 +71,26 @@ and a second `destroy()` is a no-op.
 default config) a `_xxxxxxxx` suffix is added, so read it from `fd.tag`
 rather than assuming the configured value.
 
+### Callback contract
+
+The callback is called with one argument: a non-empty `list[str]` of paths
+that exist when the dialog returns them.
+
+- `DialogMode.OPEN_FILES` (the default) returns files only. Ctrl+click and
+  Ctrl+A do not select folders. A name or absolute path typed in the
+  file-name field must be an existing file: a folder is opened instead, and a
+  missing file shows a message. Open with nothing selected and nothing typed
+  does nothing.
+- `DialogMode.OPEN_DIRS` returns folders only. Open with nothing selected
+  returns the current folder. Folders inside an archive cannot be returned;
+  the dialog says so and stays open.
+- Cancel, Esc and the window's close button hide the dialog without calling
+  the callback.
+- The file-name field is emptied whenever the dialog changes folder, so a
+  name picked in one folder is never returned for another.
+- A file chosen inside an archive is returned as an extracted temp file (see
+  below), never as an `archive|/inner` path.
+
 Selecting a file **inside** an archive (Enter, OK, or double-click) extracts it
 to a session temp directory and passes that real filesystem path to the
 callback. Those temp files are deleted when the **last** `FileDialog` in the
@@ -188,7 +208,17 @@ fd = FileDialog(callback=on_select, config=config)
 
 `FileDialog(...)` keyword arguments and `DialogConfig` fields are the same set.
 An invalid value raises `ValueError` or `TypeError` when the dialog or config
-is created.
+is created. Every `bool` field must be a real `bool`: `modal="no"` or
+`trusted_html_preview="false"` raises `TypeError` rather than counting as
+true.
+
+`FileDialog(...)` accepts `FileDialog(config, callback)`,
+`FileDialog(callback, **options)` and `FileDialog(callback=..., **options)`.
+It raises `TypeError` instead of ignoring an argument: when `config` is
+combined with keyword options (`FileDialog(config=config, modal=False)`), and
+when the callback is neither `None` nor callable (for example
+`FileDialog(on_select, config)`, which has the arguments swapped).
+`change_callback()` also rejects a non-callable.
 
 | Field | Default | Meaning |
 |-------|---------|---------|
@@ -196,7 +226,7 @@ is created.
 | `tag` | `"dpg_navigator"` | DearPyGui tag of the window. If it is already taken, a `_xxxxxxxx` suffix is added; read the tag in use from `fd.tag`. |
 | `width`, `height` | `950`, `650` | Initial window size in pixels; at least `min_size`. |
 | `min_size` | `(460, 320)` | Smallest size the user can resize the window to. |
-| `mode` | `DialogMode.OPEN_FILES` | `OPEN_FILES` lists files and folders and returns files; `OPEN_DIRS` lists and returns folders only. |
+| `mode` | `DialogMode.OPEN_FILES` | `OPEN_FILES` lists files and folders and returns existing files only; `OPEN_DIRS` lists and returns folders only, and the current folder when nothing is selected. See [Callback contract](#callback-contract). |
 | `default_path` | `None` | Starting folder. `None` means the current working directory. |
 | `filter_list` | `None` | Extensions in the filter combo, e.g. `[".*", ".py", ".txt"]`. `None` uses `DEFAULT_FILTER_LIST`; `[]` leaves the combo empty. |
 | `file_filter` | `".*"` | Filter selected at start. Must be in `filter_list`. |
@@ -249,6 +279,8 @@ The public API, which breaking-change rules apply to, is:
   (`with FileDialog(...) as fd:` calls `destroy()` on exit), and the
   read-only `tag` and `drag_payload_type` properties, including the drag
   payload data (`list[str]`);
+- the [callback contract](#callback-contract): what each mode passes to the
+  callback and when it is called;
 - the `DialogConfig` fields and their validation. Fields are keyword-only, so
   new fields may be added in a minor release.
 

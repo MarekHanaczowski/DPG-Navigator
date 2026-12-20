@@ -21,7 +21,7 @@ import pytest
 
 from dpg_navigator import _frame_callback
 from dpg_navigator._filesystem import MAX_SCAN_DEPTH, DirectoryIndex, DirectoryLister
-from dpg_navigator._types import FileEntry
+from dpg_navigator._types import DialogMode, FileEntry
 
 from .dpg_harness import entry_named, make_dialog, pump, wait_until
 
@@ -170,6 +170,7 @@ class TestTypedFileName:
             pump()
 
     def test_valid_typed_name_is_returned(self, dpg_viewport, tmp_path):
+        (tmp_path / "report v1..2.txt").write_text("x")
         chosen: list[list[str]] = []
         dialog = make_dialog(tmp_path, callback=lambda paths: chosen.append(list(paths)))
         try:
@@ -180,6 +181,110 @@ class TestTypedFileName:
             pump()
 
             assert chosen == [[os.path.join(dialog.state.current_dir, "report v1..2.txt")]]
+            assert not dpg.is_item_shown(dialog.tag)
+            assert dpg.get_value(dialog._filename_input) == ""
+        finally:
+            dialog.destroy()
+            pump()
+
+
+class TestCallbackContract:
+    """A-5: the callback only gets existing paths that fit the mode."""
+
+    def test_name_clicked_before_entering_a_folder_is_not_returned(self, dpg_viewport, tmp_path):
+        (tmp_path / "a.txt").write_text("a")
+        sub = tmp_path / "sub"
+        sub.mkdir()
+        chosen: list[list[str]] = []
+        dialog = make_dialog(tmp_path, callback=lambda paths: chosen.append(list(paths)))
+        try:
+            dialog.show()
+
+            def listed_root() -> bool:
+                return {"a.txt", "sub"} <= {e.name for e in dialog.state.row_entries.values()}
+
+            def listed_sub() -> bool:
+                return dialog.state.current_dir == str(sub) and not dialog.state.row_entries
+
+            def click_a_txt() -> None:
+                assert wait_until(listed_root)
+                file_entry = entry_named(dialog, "a.txt")
+                dialog._on_entry_click(_row_selectable(dialog, file_entry), None, file_entry)
+                assert dpg.get_value(dialog._filename_input) == "a.txt"
+
+            # Navigation of any kind (here the path box) empties the field.
+            click_a_txt()
+            dpg.set_value(dialog._path_input, str(sub))
+            dialog._on_path_enter(dialog._path_input, None, None)
+            assert wait_until(listed_sub)
+            assert dpg.get_value(dialog._filename_input) == ""
+
+            # The audit's sequence: click a.txt, double-click sub, press Open.
+            dialog.logic.go_up()
+            click_a_txt()
+            folder = entry_named(dialog, "sub")
+            cell = _row_selectable(dialog, folder)
+            dialog._on_entry_click(cell, None, folder)
+            dialog._on_entry_click(cell, None, folder)
+            assert wait_until(listed_sub)
+            assert dpg.get_value(dialog._filename_input) == ""
+
+            # Nothing selected or typed in OPEN_FILES: Open does nothing.
+            dialog._on_ok(None, None, None)
+            pump()
+            assert chosen == []
+            assert dpg.is_item_shown(dialog.tag)
+
+            # Reopening starts with an empty name too.
+            dpg.set_value(dialog._filename_input, "a.txt")
+            dialog.hide()
+            dialog.show()
+            pump()
+            assert dpg.get_value(dialog._filename_input) == ""
+        finally:
+            dialog.destroy()
+            pump()
+
+    def test_typed_folder_name_opens_the_folder(self, dpg_viewport, tmp_path):
+        sub = tmp_path / "sub"
+        sub.mkdir()
+        chosen: list[list[str]] = []
+        dialog = make_dialog(tmp_path, callback=lambda paths: chosen.append(list(paths)))
+        try:
+            dialog.show()
+            pump()
+            dpg.set_value(dialog._filename_input, "sub")
+            dialog._on_ok(None, None, None)
+            pump()
+
+            assert chosen == []
+            assert dialog.state.current_dir == str(sub)
+            assert dpg.is_item_shown(dialog.tag)
+            assert dpg.get_value(dialog._filename_input) == ""
+        finally:
+            dialog.destroy()
+            pump()
+
+    def test_open_dirs_with_nothing_selected_returns_current_folder(self, dpg_viewport, tmp_path):
+        sub = tmp_path / "sub"
+        sub.mkdir()
+        (sub / "inner").mkdir()
+        chosen: list[list[str]] = []
+        dialog = make_dialog(
+            tmp_path,
+            mode=DialogMode.OPEN_DIRS,
+            callback=lambda paths: chosen.append(list(paths)),
+        )
+        try:
+            dialog.show()
+            pump()
+            dialog.logic.navigate_to(str(sub))
+            assert wait_until(lambda: {e.name for e in dialog.state.row_entries.values()} == {"inner"})
+
+            dialog._on_ok(None, None, None)
+            pump()
+
+            assert chosen == [[str(sub)]]
             assert not dpg.is_item_shown(dialog.tag)
         finally:
             dialog.destroy()
