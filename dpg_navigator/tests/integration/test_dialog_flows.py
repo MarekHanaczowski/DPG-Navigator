@@ -19,6 +19,7 @@ from collections.abc import Callable
 import dearpygui.dearpygui as dpg
 import pytest
 
+from dpg_navigator import _frame_callback
 from dpg_navigator._filesystem import MAX_SCAN_DEPTH, DirectoryIndex, DirectoryLister
 from dpg_navigator._types import FileEntry
 
@@ -301,3 +302,71 @@ class TestDragPayload:
                 assert config["drag_data"] == [entry.full_path]
         finally:
             dialog.destroy()
+
+
+def _settled_pump_target() -> int:
+    """The frame the shared pump is armed for, once the callback thread is idle.
+
+    Frame callbacks run on DearPyGui's callback thread, which re-arms the pump
+    after the test thread has rendered a frame; wait until that settles.
+    """
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        time.sleep(0.1)
+        target = _frame_callback._target
+        if target is not None and target > dpg.get_frame_count():
+            time.sleep(0.1)
+            if _frame_callback._target == target:
+                return target
+    raise AssertionError("the UI pump was never armed for an upcoming frame")
+
+
+class TestHostFrameCallback:
+    """A-2: DearPyGui keeps one callback per frame, so the host application's
+    own ``set_frame_callback`` for the frame the dialog's pump armed replaces
+    it. The pump must recover, or the table never updates again."""
+
+    @pytest.mark.parametrize("modal", [False, True], ids=["non-modal", "modal"])
+    def test_navigation_updates_table_after_host_takes_the_armed_frame(self, dpg_viewport, tmp_path, modal):
+        sub = tmp_path / "sub"
+        sub.mkdir()
+        for index in range(3):
+            (sub / f"f{index}.txt").write_text("x")
+        dialog = make_dialog(tmp_path, modal=modal, show_preview=False)
+        host_calls: list[int] = []
+        try:
+            dialog.show()
+            assert wait_until(lambda: {e.name for e in dialog.state.row_entries.values()} == {"sub"})
+
+            armed = _settled_pump_target()
+            dpg.set_frame_callback(armed, lambda: host_calls.append(armed))
+            assert wait_until(lambda: host_calls == [armed]), "the host callback did not take the frame"
+
+            dialog.logic.navigate_to(str(sub))
+
+            def listed() -> set[str]:
+                return {e.name for e in dialog.state.row_entries.values()}
+
+            assert wait_until(lambda: listed() == {"f0.txt", "f1.txt", "f2.txt"}, timeout=10.0), (
+                f"table not updated: {sorted(listed())}, pending listing: {dialog._pending_listing is not None}"
+            )
+        finally:
+            dialog.destroy()
+            pump()
+
+
+class TestUseAfterDestroy:
+    """B-2: a destroyed dialog no longer reaches DearPyGui with a dead tag."""
+
+    def test_show_raises_and_hide_is_a_no_op(self, dpg_viewport, tmp_path):
+        dialog = make_dialog(tmp_path)
+        dialog.show()
+        pump()
+        dialog.destroy()
+        pump()
+
+        with pytest.raises(RuntimeError, match="destroyed"):
+            dialog.show()
+        dialog.hide()
+        dialog.destroy()
+        assert not dpg.does_item_exist(dialog.tag)

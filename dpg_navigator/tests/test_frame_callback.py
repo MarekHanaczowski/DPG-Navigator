@@ -14,6 +14,7 @@ from dpg_navigator import _frame_callback
 from dpg_navigator._dialog import FileDialog
 from dpg_navigator._frame_callback import _LEADS, arm_frame_callback, reset_frame_callbacks
 from dpg_navigator._html import HTMLRenderer
+from dpg_navigator._types import DialogConfig
 
 
 class _FakeDpg:
@@ -302,3 +303,126 @@ class TestPollsUseTheSharedPump:
 
         assert renderer._apply_pending.call_count == 4
         assert dialog._apply_pending_listing.call_count == 4
+
+
+class TestHostTakesTheArmedFrame:
+    """The host application's own ``dpg.set_frame_callback`` for the frame a
+    poll armed replaces the poll's registration (one slot per frame), so the
+    poll never runs and cannot re-arm itself. ``dpg.set_frame_callback(1,
+    on_startup)`` after constructing the dialog is enough."""
+
+    def setup_method(self):
+        self._saved_count = FileDialog._instance_count
+
+    def teardown_method(self):
+        FileDialog._instance_count = self._saved_count
+        FileDialog._sidebar_poll_armed = False
+        FileDialog._sidebar_poll_targets = []
+        HTMLRenderer._poll_armed = False
+        HTMLRenderer._poll_targets.clear()
+
+    @staticmethod
+    def _waiting_dialog() -> MagicMock:
+        dialog = MagicMock()
+        dialog._destroyed = False
+        dialog._has_pending_ui.return_value = False
+        return dialog
+
+    def test_dialog_pump_is_armed_again_although_its_flag_says_armed(self):
+        dpg = _FakeDpg(start=0)
+        host_calls: list[int] = []
+        FileDialog._instance_count = 1
+        with patch("dpg_navigator._dialog.dpg", dpg):
+            FileDialog._ensure_ui_pump()  # the constructor arms frame 1
+            dpg.set_frame_callback(1, lambda: host_calls.append(1))
+            dpg.render_frame()
+            assert host_calls == [1]
+            assert FileDialog._sidebar_poll_armed is True  # stale
+
+            dialog = self._waiting_dialog()  # a worker queued a listing
+            FileDialog._sidebar_poll_targets = [dialog]
+            FileDialog._ensure_ui_pump()
+            dpg.render_frame()
+
+        dialog._apply_pending_listing.assert_called_once()
+
+    def test_window_heartbeat_restarts_a_lost_pump(self):
+        """Nothing on the DearPyGui thread arms the pump after a navigation
+        (the listing arrives from a worker), so the heartbeat has to."""
+        dpg = _FakeDpg(start=0)
+        owner = FileDialog.__new__(FileDialog)
+        owner._destroyed = False
+        FileDialog._instance_count = 1
+
+        def frame() -> None:
+            dpg.render_frame()
+            owner._on_pump_heartbeat()  # DearPyGui: item_visible_handler
+
+        with patch("dpg_navigator._dialog.dpg", dpg), patch("dpg_navigator._html.dpg", dpg):
+            FileDialog._ensure_ui_pump()
+            dpg.set_frame_callback(dpg.registered[-1], lambda: None)  # host
+            for _ in range(3):
+                frame()
+            dialog = self._waiting_dialog()
+            FileDialog._sidebar_poll_targets.append(dialog)
+            for _ in range(2):
+                frame()
+
+        dialog._apply_pending_listing.assert_called()
+
+    def test_html_poll_is_armed_again_after_the_host_took_its_frame(self):
+        dpg = _FakeDpg(start=0)
+        dpg.mutex = MagicMock()  # type: ignore[attr-defined]
+        renderer = HTMLRenderer.__new__(HTMLRenderer)
+        renderer._apply_pending = MagicMock()  # type: ignore[method-assign]
+        renderer._poll_needed = MagicMock(return_value=True)  # type: ignore[method-assign]
+
+        with patch("dpg_navigator._html.dpg", dpg):
+            renderer._arm_poll()  # a render starts: frame 1
+            dpg.set_frame_callback(1, lambda: None)  # host
+            dpg.render_frame()
+            renderer._apply_pending.assert_not_called()
+            renderer._arm_poll()  # flag still claims a poll is coming
+            dpg.render_frame()
+
+        renderer._apply_pending.assert_called_once()
+
+    def test_heartbeat_restarts_the_html_poll(self):
+        dpg = _FakeDpg(start=0)
+        dpg.mutex = MagicMock()  # type: ignore[attr-defined]
+        owner = FileDialog.__new__(FileDialog)
+        owner._destroyed = False
+        renderer = HTMLRenderer.__new__(HTMLRenderer)
+        renderer._apply_pending = MagicMock()  # type: ignore[method-assign]
+        renderer._poll_needed = MagicMock(return_value=True)  # type: ignore[method-assign]
+
+        with patch("dpg_navigator._dialog.dpg", dpg), patch("dpg_navigator._html.dpg", dpg):
+            renderer._arm_poll()
+            dpg.set_frame_callback(1, lambda: None)  # host
+            dpg.render_frame()
+            owner._on_pump_heartbeat()
+            dpg.render_frame()
+
+        renderer._apply_pending.assert_called_once()
+
+    def test_heartbeat_of_a_destroyed_dialog_does_nothing(self):
+        owner = FileDialog.__new__(FileDialog)
+        owner._destroyed = True
+        FileDialog._instance_count = 1
+        with (
+            patch("dpg_navigator._dialog.arm_frame_callback") as arm,
+            patch.object(HTMLRenderer, "ensure_poll") as html_poll,
+        ):
+            owner._on_pump_heartbeat()
+        arm.assert_not_called()
+        html_poll.assert_not_called()
+
+    def test_heartbeat_is_an_item_visible_handler_on_the_window(self):
+        owner = FileDialog.__new__(FileDialog)
+        owner._config = DialogConfig(tag="pump_test")
+        with patch("dpg_navigator._dialog.dpg") as mock_dpg:
+            mock_dpg.item_handler_registry.return_value.__enter__.return_value = 77
+            owner._bind_pump_heartbeat()
+        mock_dpg.add_item_visible_handler.assert_called_once_with(callback=owner._on_pump_heartbeat)
+        mock_dpg.bind_item_handler_registry.assert_called_once_with("pump_test", 77)
+        assert owner._pump_handler == 77

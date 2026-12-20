@@ -4,6 +4,31 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- `FileDialog.show()` after `destroy()` raises
+  `RuntimeError("FileDialog has been destroyed")` instead of DearPyGui's
+  "Item not found" error; `hide()` after `destroy()` does nothing.
+- Use as a context manager (`with FileDialog(...) as fd:`, which calls
+  `destroy()` on exit) is part of the documented public API. The README
+  states that `destroy()` must run before `dpg.destroy_context()`.
+
+### Fixed
+
+- The dialog no longer freezes when the host application registers its own
+  `dpg.set_frame_callback` for the frame the dialog's update pump had armed
+  (for example `dpg.set_frame_callback(1, on_startup)` after creating the
+  dialog). DearPyGui keeps one callback per frame, so the pump stopped, and
+  listings, search results, row slices, folder sizes and background previews
+  were never applied after the first navigation. The pump no longer trusts
+  its "armed" flag, and the dialog window re-arms it on every frame it is
+  visible (`item_visible_handler`). The HTML preview poll recovers the same
+  way.
+- A worker left running by a timed-out `JobManager` shutdown (a slow job
+  while the last dialog closes) no longer swallows the stop signals of the
+  next worker pool. Before, each later `destroy()` blocked for 2 s and left
+  one more worker thread alive per create/destroy cycle.
+
 ## [1.0.0rc1] - 2026-11-23
 
 First release candidate for 1.0.0. The public API is frozen and defined in the

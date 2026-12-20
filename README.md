@@ -58,6 +58,14 @@ dpg.destroy_context()
 
 The callback can be changed at any time via `fd.change_callback(new_handler)`.
 
+Call `fd.destroy()` before `dpg.destroy_context()`. Destroying the dialog
+after the context is gone crashes the process, because DearPyGui then reads
+freed memory and this cannot be detected safely. `FileDialog` is also a
+context manager whose exit calls `destroy()`; with
+`with FileDialog(...) as fd:` the block must end before `destroy_context()`.
+After `destroy()`, `show()` raises `RuntimeError`, `hide()` does nothing,
+and a second `destroy()` is a no-op.
+
 `fd.tag` is the DearPyGui tag of the dialog window. It is usually
 `DialogConfig.tag`, but when that tag is already taken (two dialogs with the
 default config) a `_xxxxxxxx` suffix is added, so read it from `fd.tag`
@@ -237,9 +245,10 @@ The public API, which breaking-change rules apply to, is:
   `DialogMode`, `StyleVariant`, `DEFAULT_FILTER_LIST`, `SelectionCallback`,
   `load_font_with_unicode`, and the `*_available()` probes;
 - `FileDialog(...)` construction, the methods `show()`, `hide()`,
-  `destroy()`, `change_callback()`, and the read-only `tag` and
-  `drag_payload_type` properties, including the drag payload data
-  (`list[str]`);
+  `destroy()`, `change_callback()`, use as a context manager
+  (`with FileDialog(...) as fd:` calls `destroy()` on exit), and the
+  read-only `tag` and `drag_payload_type` properties, including the drag
+  payload data (`list[str]`);
 - the `DialogConfig` fields and their validation. Fields are keyword-only, so
   new fields may be added in a minor release.
 
