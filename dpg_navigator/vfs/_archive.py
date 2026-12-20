@@ -6,12 +6,13 @@ import datetime
 import fnmatch
 import hashlib
 import logging
+import ntpath
 import os
 import zipfile
 from collections.abc import Collection
 from typing import Any
 
-from .._preview_limits import PDF_PREVIEW_MAX_BYTES
+from .._preview_limits import ARCHIVE_EXTRACT_MAX_BYTES, PDF_PREVIEW_MAX_BYTES
 from .._preview_registry import SEVEN_Z_EXTS, ZIP_EXTS
 from .._types import FileEntry
 from ._base import VFSProvider
@@ -25,10 +26,68 @@ try:
 except Exception:
     _py7zr = None
 
+SEVEN_Z_SOLID_PREFIX_MAX_BYTES: int = ARCHIVE_EXTRACT_MAX_BYTES
+"""Most uncompressed bytes a 7z extract may decode *before* the requested member.
 
-def _short_md5(data: bytes) -> str:
-    """Return an 8-char MD5 hex digest for non-cryptographic naming."""
-    return hashlib.md5(data, usedforsecurity=False).hexdigest()[:8]
+7z stores members in solid blocks (folders) that only decode from their
+start, so reaching a small member decompresses every member stored before it
+in the same block. The extract budget caps the member itself; this caps the
+work spent getting to it (a 153 KB archive holding 1 GiB of zeros before a
+5-byte file took 5.2 s). It equals ``ARCHIVE_EXTRACT_MAX_BYTES``: reaching a
+member may cost at most as much as extracting the largest member accepted.
+"""
+
+
+def _short_md5(data: bytes, length: int = 8) -> str:
+    """Return a *length*-char MD5 hex digest for non-cryptographic naming."""
+    return hashlib.md5(data, usedforsecurity=False).hexdigest()[:length]
+
+
+def _normalize_member_name(name: str) -> str:
+    """Return a stored member name with ``/`` separators and no outer slashes.
+
+    This is the form the listing shows and virtual paths carry.
+    """
+    return name.replace("\\", "/").strip("/")
+
+
+def _is_unsafe_member_name(name: str) -> bool:
+    """True when a member name is absolute or carries a drive or UNC prefix.
+
+    Joined to a directory, such a name replaces the directory instead of
+    going below it, and on Windows ``//host/share/x`` then makes any
+    ``realpath``/``exists``/``open`` connect to that host (and send the
+    user's NTLM credentials). Windows rules apply on every platform, because
+    an archive written anywhere can be opened on Windows: a leading ``/`` or
+    ``\\`` (root-relative or UNC), whatever ``os.path.isabs`` calls absolute,
+    and any segment that starts with a drive (``C:x``, ``dir/C:/x``).
+    """
+    if name.startswith(("/", "\\")) or os.path.isabs(name):
+        return True
+    return any(ntpath.splitdrive(segment)[0] for segment in name.replace("\\", "/").split("/"))
+
+
+def _member_key(internal_path: str) -> str:
+    """Directory name for one member: a digest of its normalized path, case kept.
+
+    Every member is extracted into its own directory, so names that collide
+    on a case-insensitive filesystem (``xt_TCPMSS.c``/``xt_tcpmss.c``) never
+    overwrite each other.
+    """
+    return _short_md5(internal_path.encode("utf-8", "surrogatepass"), 16)
+
+
+def _member_dest(dest_root: str, member_name: str) -> str:
+    """Return the file path of *member_name* inside its own *dest_root*.
+
+    Only the member's base name is joined, so no directory part of the stored
+    name reaches the filesystem. A base name that could still leave
+    *dest_root* (a drive such as ``C:x``) raises ``OSError``.
+    """
+    base = _normalize_member_name(member_name).rsplit("/", 1)[-1]
+    if base in ("", ".", "..") or _is_unsafe_member_name(base):
+        raise OSError(f"Refusing unsafe archive member name: {member_name!r}")
+    return os.path.join(dest_root, base)
 
 
 class ArchiveVFSProvider(VFSProvider):
@@ -108,8 +167,10 @@ class ArchiveVFSProvider(VFSProvider):
                         # Normalize like the 7z branch so members stored with
                         # backslash separators list (and later extract) as
                         # nested paths instead of flat unextractable names.
-                        p = info.filename.replace("\\", "/").strip("/")
-                        if _has_dotdot_segment(p):
+                        # Names extraction refuses (``..``, absolute, drive or
+                        # UNC) are not listed either.
+                        p = _normalize_member_name(info.filename)
+                        if _has_dotdot_segment(p) or _is_unsafe_member_name(info.filename):
                             continue
                         if internal_dir and not p.startswith(internal_dir + "/"):
                             continue
@@ -139,8 +200,8 @@ class ArchiveVFSProvider(VFSProvider):
                     return entries
                 with _py7zr.SevenZipFile(archive_path, "r") as z:
                     for info in z.list():
-                        p = info.filename.replace("\\", "/").strip("/")
-                        if _has_dotdot_segment(p):
+                        p = _normalize_member_name(info.filename)
+                        if _has_dotdot_segment(p) or _is_unsafe_member_name(info.filename):
                             continue
                         if internal_dir and not p.startswith(internal_dir + "/"):
                             continue
@@ -173,15 +234,27 @@ class ArchiveVFSProvider(VFSProvider):
         max_size: int | None = None,
         allow_large_extensions: Collection[str] = (),
     ) -> str | None:
+        """Extract one member to ``temp_root/<archive>/<member>/<base name>``.
+
+        Returns ``None`` for members that are missing, directories, encrypted,
+        over the budget, named with ``..``, an absolute path, a drive or a UNC
+        prefix, or (7z) stored after more than
+        :data:`SEVEN_Z_SOLID_PREFIX_MAX_BYTES` of data in their solid block.
+        """
         split = split_archive_path(virtual_path)
         if split is None:
             return None
 
         try:
             archive_path = split[0]
-            internal_path = split[1].replace("\\", "/").strip("/")
+            internal_path = _normalize_member_name(split[1])
             if _has_dotdot_segment(internal_path):
                 _log.warning("Refusing archive member with '..' segment: %s", internal_path)
+                return None
+            if not internal_path:
+                return None
+            if _is_unsafe_member_name(internal_path):
+                _log.warning("Refusing archive member with an absolute, drive or UNC name: %r", internal_path)
                 return None
 
             if not os.path.isfile(archive_path):
@@ -200,17 +273,26 @@ class ArchiveVFSProvider(VFSProvider):
             def _is_oversized(size: int | None) -> bool:
                 return budget is not None and size is not None and size > budget
 
-            archive_hash = _short_md5(archive_path.encode())
-            archive_temp_root = os.path.join(temp_root, archive_hash)
-            os.makedirs(archive_temp_root, exist_ok=True)
+            # Every member gets its own directory, named after its normalized
+            # path: temp_root/<archive>/<member>/<base name>. Members whose
+            # names collide on the host filesystem (case variants on NTFS)
+            # cannot overwrite each other, and the caller still gets a path
+            # ending in the member's own file name.
+            member_root = os.path.join(temp_root, _short_md5(archive_path.encode()), _member_key(internal_path))
 
             extracted_path = ""
-            real_root = os.path.realpath(archive_temp_root)
+            real_root = ""
 
             if is_zip:
                 with zipfile.ZipFile(archive_path, "r") as zf:
                     info = _zip_member_info(zf, internal_path)
                     if info is None:
+                        return None
+                    # Checked on the stored name before any path is built:
+                    # ``//host/share/x`` normalizes to a harmless-looking
+                    # ``host/share/x`` (audit A-1).
+                    if _is_unsafe_member_name(info.filename):
+                        _log.warning("Refusing archive member with an absolute, drive or UNC name: %r", info.filename)
                         return None
                     if info.flag_bits & 0x1:
                         _log.warning("Encrypted ZIP not supported for preview: %s", archive_path)
@@ -220,11 +302,10 @@ class ArchiveVFSProvider(VFSProvider):
                     if _is_oversized(info.file_size):
                         _log.warning("Archive member exceeds preview size limit: %s", internal_path)
                         return None
-                    target = os.path.realpath(os.path.join(archive_temp_root, info.filename))
-                    if not is_within_directory(target, real_root):
-                        _log.warning("ZipSlip attempt blocked: %s", info.filename)
+                    real_root = _prepare_member_root(member_root, internal_path)
+                    if not real_root:
                         return None
-                    extracted_path = _extract_zip_member(zf, info, archive_temp_root, budget)
+                    extracted_path = _extract_zip_member(zf, info, member_root, budget)
             elif is_7z:
                 if _py7zr is None:
                     _log.warning("py7zr is not installed, cannot extract from .7z")
@@ -240,24 +321,34 @@ class ArchiveVFSProvider(VFSProvider):
                     if encrypted:
                         _log.warning("Encrypted 7z not supported for preview: %s", archive_path)
                         return None
-                    target_info = next(
-                        (info for info in z.list() if info.filename.replace("\\", "/").strip("/") == internal_path),
-                        None,
-                    )
+                    target_info = _pick_member(z.list(), internal_path)
                     if target_info is None:
+                        return None
+                    if _is_unsafe_member_name(target_info.filename):
+                        _log.warning(
+                            "Refusing archive member with an absolute, drive or UNC name: %r", target_info.filename
+                        )
                         return None
                     if _is_oversized(target_info.uncompressed):
                         _log.warning("Archive member exceeds preview size limit: %s", internal_path)
                         return None
-                    target = os.path.realpath(os.path.join(archive_temp_root, internal_path))
-                    if not is_within_directory(target, real_root):
-                        _log.warning("ZipSlip attempt blocked: %s", internal_path)
+                    prefix = _solid_prefix_bytes(z, target_info.filename)
+                    if prefix > SEVEN_Z_SOLID_PREFIX_MAX_BYTES:
+                        _log.warning(
+                            "Refusing 7z member %s: %d bytes would be decompressed before it (limit %d)",
+                            internal_path,
+                            prefix,
+                            SEVEN_Z_SOLID_PREFIX_MAX_BYTES,
+                        )
+                        return None
+                    real_root = _prepare_member_root(member_root, internal_path)
+                    if not real_root:
                         return None
                     extracted_path = _extract_7z_member(
                         z,
                         target_info.filename,
                         internal_path,
-                        archive_temp_root,
+                        member_root,
                         budget,
                     )
 
@@ -304,10 +395,81 @@ def _zip_member_info(zf: zipfile.ZipFile, internal_path: str) -> zipfile.ZipInfo
         return zf.getinfo(internal_path)
     except KeyError:
         pass
-    for info in zf.infolist():
-        if info.filename.replace("\\", "/").strip("/") == internal_path:
-            return info
-    return None
+    picked: zipfile.ZipInfo | None = _pick_member(zf.infolist(), internal_path)
+    return picked
+
+
+def _pick_member(members: Any, internal_path: str) -> Any:
+    """Return the first member whose normalized name is *internal_path*.
+
+    A member with a safe stored name wins over one that normalizes to the same
+    path from an absolute, drive or UNC name; the unsafe one is returned only
+    when it is the sole match, so the caller can refuse it by name.
+    """
+    unsafe = None
+    for member in members:
+        if _normalize_member_name(member.filename) != internal_path:
+            continue
+        if not _is_unsafe_member_name(member.filename):
+            return member
+        if unsafe is None:
+            unsafe = member
+    return unsafe
+
+
+def _prepare_member_root(member_root: str, internal_path: str) -> str:
+    """Create a member's own directory and return its resolved path.
+
+    Returns ``""`` when the member's file would resolve outside it. Only
+    paths built from *member_root* and the checked base name reach the
+    filesystem here.
+    """
+    os.makedirs(member_root, exist_ok=True)
+    real_root = os.path.realpath(member_root)
+    target = os.path.realpath(_member_dest(member_root, internal_path))
+    if not is_within_directory(target, real_root):
+        _log.warning("ZipSlip attempt blocked: %s", internal_path)
+        return ""
+    return real_root
+
+
+def _solid_prefix_bytes(archive: Any, archive_name: str) -> int:
+    """Uncompressed bytes py7zr decodes before it reaches *archive_name*.
+
+    py7zr decodes a solid folder from its start: every member stored before
+    the target in the same folder is decompressed for its CRC check, while
+    folders without a target are skipped. Members are listed in storage
+    order, so the members before the target in its folder are the ones listed
+    before it with the same ``folder``. All members with the target's stored
+    name are extracted, so the count runs up to the last of them.
+
+    An empty target has no folder. In a one-folder archive py7zr still checks
+    every member before it; with several folders it decodes nothing. When
+    the archive model has no folder information, every member listed before
+    the target counts: an upper bound.
+    """
+    files = getattr(archive, "files", None)
+    members = list(files) if files is not None else list(archive.list())
+    matches = [index for index, member in enumerate(members) if member.filename == archive_name]
+    if not matches:
+        return 0
+    has_folders = all(hasattr(member, "folder") for member in members)
+    target_folders = {
+        id(folder) for folder in (getattr(members[i], "folder", None) for i in matches) if folder is not None
+    }
+    if has_folders and not target_folders:
+        all_folders = {id(member.folder) for member in members if member.folder is not None}
+        if len(all_folders) > 1:
+            return 0
+    total = 0
+    for member in members[: matches[-1]]:
+        if getattr(member, "emptystream", False):
+            continue
+        folder = getattr(member, "folder", None)
+        if target_folders and folder is not None and id(folder) not in target_folders:
+            continue
+        total += int(member.uncompressed or 0)
+    return total
 
 
 def _unlink_quiet(path: str) -> None:
@@ -318,11 +480,13 @@ def _unlink_quiet(path: str) -> None:
 
 
 def _extract_zip_member(zf: zipfile.ZipFile, info: zipfile.ZipInfo, dest_root: str, budget: int | None) -> str:
-    """Stream a ZIP member to disk and abort if the write budget is exceeded."""
-    dest = os.path.join(dest_root, info.filename)
-    parent = os.path.dirname(dest)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
+    """Stream a ZIP member to ``dest_root/<base name>``; abort past the write budget.
+
+    The stored name supplies only its base name (see :func:`_member_dest`),
+    never a directory part, a drive or a UNC prefix.
+    """
+    dest = _member_dest(dest_root, info.filename)
+    os.makedirs(dest_root, exist_ok=True)
     if os.path.islink(dest) or os.path.isdir(dest):
         raise OSError("Refusing to extract over a non-regular path")
     written = 0
@@ -352,7 +516,7 @@ def _extract_7z_member(
     dest_root: str,
     budget: int | None,
 ) -> str:
-    """Extract one 7z member, aborting if the write budget is exceeded.
+    """Extract one 7z member to ``dest_root/<base name>``, within the write budget.
 
     The streaming path hands py7zr a ``WriterFactory`` whose writers subclass
     ``py7zr.io.Py7zIO`` and enforce *budget* on every ``write``. py7zr
@@ -361,10 +525,8 @@ def _extract_7z_member(
     a plain on-disk extract followed by a size check. Any failure removes the
     partial file before the exception propagates.
     """
-    dest = os.path.join(dest_root, internal_path.replace("/", os.sep))
-    parent = os.path.dirname(dest)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
+    dest = _member_dest(dest_root, internal_path)
+    os.makedirs(dest_root, exist_ok=True)
     if os.path.islink(dest) or os.path.isdir(dest):
         raise OSError("Refusing to extract over a non-regular path")
 
@@ -395,13 +557,16 @@ def _extract_7z_member(
         if hasattr(archive, "reset"):
             archive.reset()
 
-    raw_dest = os.path.join(dest_root, archive_name)
+    # py7zr writes under the member's raw stored name. extract_file refuses
+    # absolute, drive and UNC names before it gets here; never build a path
+    # from one in case another caller does not.
+    raw_dest = dest if _is_unsafe_member_name(archive_name) else os.path.join(dest_root, archive_name)
     try:
         archive.extract(targets=[archive_name], path=dest_root)
-        # py7zr writes under the member's *raw* stored name; a name that
-        # normalizes differently (e.g. a literal backslash on POSIX) lands
-        # elsewhere under dest_root. Move it to the computed dest so the
-        # budget check below and the finalize checks always see the payload.
+        # py7zr writes under the member's *raw* stored name, which may have
+        # directory parts or normalize differently (e.g. a literal backslash
+        # on POSIX). Move it to the computed dest so the budget check below
+        # and the finalize checks always see the payload.
         if not os.path.exists(dest) and os.path.lexists(raw_dest):
             os.replace(raw_dest, dest)
         if budget is not None and os.path.isfile(dest) and os.path.getsize(dest) > budget:

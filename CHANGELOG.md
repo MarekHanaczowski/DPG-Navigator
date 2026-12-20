@@ -15,6 +15,21 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Members of one archive no longer overwrite each other when extracted. All
+  members shared one directory tree, so names that differ only in case
+  (`xt_TCPMSS.c` and `xt_tcpmss.c`) were the same file on Windows and macOS,
+  and selecting both returned two paths with the same content. Each member is
+  now extracted into its own folder; the returned path still ends with the
+  member's file name.
+- Opening a member of a solid 7z archive no longer decompresses an unbounded
+  amount of data. Reaching a member decodes every member stored before it in
+  the same solid block, so a 153 KB archive with 1 GiB of zeros before a
+  5-byte file took 5.2 s. A member with more than 512 MiB stored before it is
+  now refused.
+- HTML, Markdown and Word previews in a narrow preview pane no longer lose
+  the right-hand part of the text. Chrome lays a page out at least 500 px
+  wide, so a narrower pane now gets a 500 px render scaled down to fit. The
+  20 px Windows overscan crop, which cut real content, is gone.
 - The dialog no longer freezes when the host application registers its own
   `dpg.set_frame_callback` for the frame the dialog's update pump had armed
   (for example `dpg.set_frame_callback(1, on_startup)` after creating the
@@ -28,6 +43,29 @@ All notable changes to this project will be documented in this file.
   while the last dialog closes) no longer swallows the stop signals of the
   next worker pool. Before, each later `destroy()` blocked for 2 s and left
   one more worker thread alive per create/destroy cycle.
+
+### Security
+
+- Selecting or previewing a ZIP member named with a UNC path
+  (`//host/share/x`) no longer makes Windows connect to that host. The path
+  check ran on the stored name, so it opened `\\host\share\x`, and Windows
+  sent the user's NTLM credentials, before the member was refused. Members
+  whose stored name is absolute or has a drive or UNC prefix (`/x`, `C:x`,
+  `C:/x`, `//host/share/x`) are now refused before any path is built, in ZIP
+  and 7z archives, and are no longer listed.
+- Safe-mode HTML previews now apply their Content-Security-Policy.
+  html2image wrapped every page in its own `<html><head><body>` template,
+  which moved the CSP `<meta>` into `<body>`, where Chrome ignores it, and
+  rendered the page in quirks mode. The page is now written to the render's
+  temporary folder exactly as prepared (UTF-8 with a byte order mark), and
+  Chrome loads that file.
+- The safe-mode HTML sanitizer no longer stalls on hostile markup. Deep
+  nesting, re-opened formatting tags, finely split text or content misplaced
+  in tables could keep the preview worker busy for minutes on a few hundred
+  KiB. Parsing now stops at fixed limits (20,000 tags, 100,000 character
+  references, 20,000 elements, 256 levels of nesting, plus text-copy and
+  table-placement budgets), and the preview shows "too complex for preview".
+  Sanitized output is unchanged.
 
 ## [1.0.0rc1] - 2026-11-23
 
