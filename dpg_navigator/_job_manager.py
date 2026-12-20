@@ -98,22 +98,37 @@ class JobManager:
 
     @classmethod
     def _worker(cls, generation: int) -> None:
+        """Run queued jobs until a stop for this pool *generation* arrives.
+
+        A shutdown that times out while a job runs leaves its worker behind,
+        and a newer pool's worker may meanwhile consume (and drop) the stop
+        meant for it. So a worker whose pool has been shut down leaves after
+        its job without touching the queue again: there it would take, and
+        drop, a stop meant for the newer pool, whose ``shutdown()`` would then
+        wait out its timeout and leave a worker running.
+        """
         while True:
             item = cls._work_queue.get()
             if isinstance(item, _Stop):
                 if item.generation == generation:
                     return
-                continue
+                if item.generation > generation:
+                    # A newer pool's stop reached a worker of an older pool:
+                    # hand it back to its owner and leave as well.
+                    cls._work_queue.put(item)
+                    return
+                continue  # left over from an older pool whose worker is gone
             future, fn, args, kwargs = item
-            if not future.set_running_or_notify_cancel():
-                continue
-            try:
-                future.set_result(fn(*args, **kwargs))
-            except Exception as exc:
-                # Most callers fire-and-forget and never read the future, so
-                # log the traceback here or the failure would vanish.
-                _log.exception("JobManager job %r failed", fn)
-                future.set_exception(exc)
+            if future.set_running_or_notify_cancel():
+                try:
+                    future.set_result(fn(*args, **kwargs))
+                except Exception as exc:
+                    # Most callers fire-and-forget and never read the future, so
+                    # log the traceback here or the failure would vanish.
+                    _log.exception("JobManager job %r failed", fn)
+                    future.set_exception(exc)
+            if generation != cls._pool_generation:
+                return
 
     @classmethod
     def ensure_running(cls) -> None:

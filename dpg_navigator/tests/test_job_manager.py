@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import queue
 import threading
 import time
 from unittest.mock import patch
@@ -176,3 +177,80 @@ class TestJobManagerPool:
             assert any("timed out" in rec.message for rec in caplog.records)
             release.set()
             _join_workers()
+
+
+def _live_workers() -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t.name.startswith("dpg_nav_worker") and t.is_alive()]
+
+
+class TestWorkerLeftByTimedOutShutdown:
+    """A job outlives ``shutdown(timeout)`` (a slow preview while the last
+    dialog closes). Its worker must not swallow the next pool's stops."""
+
+    def test_next_pool_shuts_down_fast_and_leaks_no_thread(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow() -> None:
+            started.set()
+            release.wait(timeout=5)
+
+        with patch.object(jobmod, "_MAX_WORKERS", 2):
+            JobManager.shutdown(wait=True, timeout=2.0)
+            before = set(_live_workers())
+
+            def new_workers() -> list[threading.Thread]:
+                return [t for t in _live_workers() if t not in before]
+
+            JobManager.submit(slow)
+            assert started.wait(timeout=2)
+            JobManager.shutdown(wait=True, timeout=0.05)  # times out
+            deadline = time.monotonic() + 1.0
+            while len(new_workers()) > 1 and time.monotonic() < deadline:
+                time.sleep(0.01)  # the idle worker is still leaving
+            stale = new_workers()
+            assert len(stale) == 1
+
+            # A new dialog starts a new pool. One of its workers takes (and
+            # drops) the stop the timed-out shutdown left for the busy one.
+            assert JobManager.submit(lambda: "ok").result(timeout=2) == "ok"
+            release.set()
+            stale[0].join(timeout=1.0)
+            assert not stale[0].is_alive(), "the stale worker went back to the queue"
+
+            began = time.monotonic()
+            JobManager.shutdown(wait=True, timeout=1.0)
+            assert time.monotonic() - began < 0.5
+            deadline = time.monotonic() + 0.5
+            while new_workers() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert new_workers() == []
+
+    @staticmethod
+    def _run_worker(generation: int, timeout: float = 1.0) -> bool:
+        """Run one worker loop on a thread; True if it returned in time."""
+        worker = threading.Thread(target=JobManager._worker, args=(generation,), daemon=True)
+        worker.start()
+        worker.join(timeout)
+        return not worker.is_alive()
+
+    def test_stale_worker_hands_a_newer_stop_back(self):
+        """A worker of an older pool that still reaches the queue leaves and
+        puts the newer pool's stop back for its owner."""
+        work_queue: queue.Queue[object] = queue.Queue()
+        stop = jobmod._Stop(5)
+        work_queue.put(stop)
+        with patch.object(JobManager, "_work_queue", work_queue), patch.object(JobManager, "_pool_generation", 6):
+            exited = self._run_worker(4)
+            if not exited:
+                work_queue.put(jobmod._Stop(4))  # release the thread
+        assert exited
+        assert work_queue.get_nowait() is stop
+
+    def test_current_worker_drops_an_older_pools_stop(self):
+        work_queue: queue.Queue[object] = queue.Queue()
+        work_queue.put(jobmod._Stop(4))
+        work_queue.put(jobmod._Stop(5))
+        with patch.object(JobManager, "_work_queue", work_queue), patch.object(JobManager, "_pool_generation", 5):
+            assert self._run_worker(5)
+        assert work_queue.empty()

@@ -10,6 +10,8 @@ from __future__ import annotations
 import time
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from dpg_navigator._dialog import FileDialog
 from dpg_navigator._filesystem import DirectoryIndex
 from dpg_navigator._types import DialogConfig, FileEntry
@@ -331,6 +333,30 @@ class TestInstanceCount:
         jobs.shutdown.assert_called_once()
         cleanup.assert_called_once()
 
+    def test_destroy_deletes_the_pump_heartbeat(self):
+        FileDialog._instance_count = 2
+        dialog = self._bare_dialog()
+        dialog._pump_handler = 55
+        with (
+            patch("dpg_navigator._dialog.dpg") as mock_dpg,
+            patch("dpg_navigator._dialog.JobManager"),
+            patch("dpg_navigator._dialog.DirectoryLister.cleanup_temp_files"),
+        ):
+            mock_dpg.does_item_exist.return_value = True
+            dialog.destroy()
+        mock_dpg.delete_item.assert_any_call(55)
+        assert dialog._pump_handler is None
+
+    def test_failed_constructor_deletes_the_pump_heartbeat(self):
+        dialog = FileDialog.__new__(FileDialog)
+        dialog._config = DialogConfig(tag="partial")
+        dialog._pump_handler = 55
+        with patch("dpg_navigator._dialog.dpg") as mock_dpg:
+            mock_dpg.does_item_exist.return_value = True
+            dialog._rollback_partial_init()
+        mock_dpg.delete_item.assert_any_call(55)
+        assert dialog._pump_handler is None
+
     def test_destroy_decrements_when_preview_raises(self):
         FileDialog._instance_count = 1
         dialog = self._bare_dialog()
@@ -346,6 +372,65 @@ class TestInstanceCount:
         assert FileDialog._instance_count == 0
         jobs.shutdown.assert_called_once()
         cleanup.assert_called_once()
+
+
+class TestUseAfterDestroy:
+    """``show()``/``hide()`` on a destroyed dialog used to reach DearPyGui with
+    a deleted tag and raise its raw "Item not found" error."""
+
+    def setup_method(self):
+        self._saved = FileDialog._instance_count
+
+    def teardown_method(self):
+        FileDialog._instance_count = self._saved
+
+    def _destroyed_dialog(self) -> FileDialog:
+        dialog = FileDialog.__new__(FileDialog)
+        dialog._destroyed = False
+        dialog._awaiting_sidebar_drives = False
+        dialog._pending_sidebar_drives = None
+        dialog._pending_listing = None
+        dialog.logic = MagicMock()
+        dialog._preview = MagicMock()
+        dialog._icons = MagicMock()
+        dialog._config = DialogConfig(tag="gone")
+        dialog._key_handler = 1
+        FileDialog._instance_count = 2  # another dialog keeps the shared state
+        with patch("dpg_navigator._dialog.dpg") as mock_dpg:
+            mock_dpg.does_item_exist.return_value = False
+            dialog.destroy()
+        return dialog
+
+    def test_show_raises_runtime_error(self):
+        dialog = self._destroyed_dialog()
+        with patch("dpg_navigator._dialog.dpg") as mock_dpg, pytest.raises(RuntimeError, match="destroyed"):
+            dialog.show()
+        mock_dpg.show_item.assert_not_called()
+        dialog.logic.navigate_to.assert_not_called()
+
+    def test_hide_is_a_no_op(self):
+        dialog = self._destroyed_dialog()
+        with patch("dpg_navigator._dialog.dpg") as mock_dpg:
+            dialog.hide()
+        mock_dpg.hide_item.assert_not_called()
+
+    def test_destroy_twice_releases_once(self):
+        dialog = self._destroyed_dialog()
+        assert FileDialog._instance_count == 1
+        with patch("dpg_navigator._dialog.dpg") as mock_dpg, patch("dpg_navigator._dialog.JobManager") as jobs:
+            dialog.destroy()
+        assert FileDialog._instance_count == 1
+        mock_dpg.delete_item.assert_not_called()
+        jobs.shutdown.assert_not_called()
+
+    def test_context_manager_destroys_on_exit(self):
+        dialog = FileDialog.__new__(FileDialog)
+        dialog._destroyed = False
+        with patch.object(FileDialog, "destroy") as destroy:
+            with dialog as entered:
+                assert entered is dialog
+                destroy.assert_not_called()
+            destroy.assert_called_once_with()
 
 
 class TestKeyboardFocusAndSelectAll:
