@@ -20,11 +20,12 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Collection
+from dataclasses import dataclass
 
 _log = logging.getLogger(__name__)
 
 from . import _platform
-from ._types import FileEntry
+from ._types import DialogMode, FileEntry
 from .vfs import VFSRegistry
 from .vfs._local import MAX_SCAN_DEPTH as MAX_SCAN_DEPTH
 from .vfs._local import compute_dir_size_info
@@ -293,6 +294,128 @@ def build_selection_list(
             return []
         return [os.path.join(current_dir, typed_name)]
     return list(selected_files)
+
+
+@dataclass(frozen=True)
+class SelectionOutcome:
+    """What the Open button does with the selection and the typed name.
+
+    At most one field is set. ``paths`` (never empty when set) go to the host
+    callback; archive members among them still have to be extracted.
+    ``navigate_to`` opens a folder instead (a folder named in the file-name
+    field in ``OPEN_FILES`` mode). ``error`` is a ``(title, message)`` pair to
+    show while the dialog stays open. Nothing set means there is nothing to
+    return yet: the dialog stays open without a message.
+    """
+
+    paths: tuple[str, ...] = ()
+    navigate_to: str | None = None
+    error: tuple[str, str] | None = None
+
+
+ARCHIVE_FOLDER_ERROR = ("Not supported", "Folders inside an archive cannot be selected.")
+"""``(title, message)`` for ``OPEN_DIRS`` inside an archive: a virtual folder
+path is useless to the host and cannot be extracted as a file."""
+
+
+def resolve_selection(
+    selected_files: list[str],
+    typed_name: str,
+    current_dir: str,
+    mode: DialogMode,
+) -> SelectionOutcome:
+    """Apply the callback contract to what Open would return.
+
+    The selection wins over the typed name. Every returned path exists and
+    fits *mode*: files in ``OPEN_FILES``, folders in ``OPEN_DIRS``. A typed
+    name or absolute path that names a folder in ``OPEN_FILES`` mode is
+    opened instead of returned. ``OPEN_DIRS`` with nothing selected or typed
+    returns *current_dir*; ``OPEN_FILES`` returns nothing. Relative names go
+    through :func:`typed_name_error` and :func:`build_selection_list`.
+    Archive members are looked up here but extracted by the caller; folders
+    inside an archive are never returned.
+    """
+    want_dirs = mode == DialogMode.OPEN_DIRS
+    if selected_files:
+        for path in selected_files:
+            if is_archive_virtual_path(path):
+                # A member is checked when it is extracted; a folder cannot be.
+                if want_dirs:
+                    return SelectionOutcome(error=ARCHIVE_FOLDER_ERROR)
+                continue
+            error = _kind_error(path, want_dirs)
+            if error is not None:
+                return SelectionOutcome(error=error)
+        return SelectionOutcome(paths=tuple(selected_files))
+
+    typed_name = typed_name.strip()
+    if typed_name:
+        name_error = typed_name_error(typed_name, current_dir)
+        if name_error is not None:
+            return SelectionOutcome(error=("Invalid file name", name_error))
+        return _resolve_typed_path(build_selection_list([], typed_name, current_dir)[0], want_dirs)
+
+    if not want_dirs:
+        return SelectionOutcome()
+    if is_archive_virtual_path(current_dir):
+        return SelectionOutcome(error=ARCHIVE_FOLDER_ERROR)
+    error = _kind_error(current_dir, want_dirs=True)
+    if error is not None:
+        return SelectionOutcome(error=error)
+    return SelectionOutcome(paths=(current_dir,))
+
+
+def _kind_error(path: str, want_dirs: bool) -> tuple[str, str] | None:
+    """``(title, message)`` when local *path* is missing or of the wrong kind."""
+    fits = os.path.isdir(path) if want_dirs else os.path.isfile(path)
+    if fits:
+        return None
+    noun = "Folder" if want_dirs else "File"
+    if not os.path.exists(path):
+        return (f"{noun} not found", f"'{path}' does not exist.")
+    return (f"Not a {noun.lower()}", f"'{path}' is not a {noun.lower()}.")
+
+
+def _resolve_typed_path(candidate: str, want_dirs: bool) -> SelectionOutcome:
+    """Resolve the full path built from the file-name field."""
+    if is_archive_virtual_path(candidate):
+        if want_dirs:
+            return SelectionOutcome(error=ARCHIVE_FOLDER_ERROR)
+        member, is_dir = _archive_member(candidate)
+        if is_dir is None:
+            return SelectionOutcome(error=("File not found", f"'{member}' does not exist."))
+        return SelectionOutcome(navigate_to=member) if is_dir else SelectionOutcome(paths=(member,))
+    candidate = os.path.normpath(candidate)
+    if not want_dirs and os.path.isdir(candidate):
+        return SelectionOutcome(navigate_to=candidate)
+    error = _kind_error(candidate, want_dirs)
+    if error is not None:
+        return SelectionOutcome(error=error)
+    return SelectionOutcome(paths=(candidate,))
+
+
+def _archive_member(virtual_path: str) -> tuple[str, bool | None]:
+    """Return ``(canonical path, is_dir)`` for an ``archive|/inner`` path.
+
+    *is_dir* is ``None`` when the archive or the member does not exist. The
+    archive root (``archive|/``) is a folder. The member is found by listing
+    its parent folder, the way the dialog lists it.
+    """
+    split = split_archive_path(virtual_path)
+    if split is None:
+        return virtual_path, None
+    archive_path, inner = split
+    inner = inner.replace("\\", "/").strip("/")
+    canonical = f"{archive_path}|/{inner}"
+    if not os.path.isfile(archive_path):
+        return canonical, None
+    if not inner:
+        return canonical, True
+    parent, _, name = inner.rpartition("/")
+    for entry in DirectoryLister.list_directory(f"{archive_path}|/{parent}", show_hidden=True):
+        if entry.name == name:
+            return entry.full_path, entry.is_dir
+    return canonical, None
 
 
 def resolve_archive_selection(

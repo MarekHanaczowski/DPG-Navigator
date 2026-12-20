@@ -143,7 +143,12 @@ class KeyboardMixin:
             self._refresh_listing()
 
     def _on_key_a(self, sender: Any, app_data: Any, user_data: Any) -> None:
-        """Ctrl+A: select all visible entries."""
+        """Ctrl+A: select every listed entry the mode can return.
+
+        Files in OPEN_FILES mode, folders in OPEN_DIRS mode. A row of the
+        other kind that is highlighted because it was clicked or reached with
+        the arrow keys loses its highlight, so it does not look selected.
+        """
         if (
             not self._is_dialog_active()
             or not _platform.is_mod_key_down()
@@ -151,6 +156,7 @@ class KeyboardMixin:
             or self._dialog_text_input_active()
         ):
             return
+        want_dirs = self._config.mode == DialogMode.OPEN_DIRS
         # "All" includes the rows of a large listing that are not built yet.
         self._finish_pending_rows()
         for child in dpg.get_item_children(self._explorer_table, 1):
@@ -158,11 +164,18 @@ class KeyboardMixin:
             for widget in row_children:
                 ud = dpg.get_item_user_data(widget)
                 if isinstance(ud, FileEntry):
+                    if ud.is_dir != want_dirs:
+                        break
                     dpg.set_value(widget, True)
                     if ud.full_path not in self._selected_files:
                         self._selected_files.append(ud.full_path)
                         self._selected_elements.append(widget)
                     break
+        focused = self._last_clicked_element
+        if focused is not None and dpg.does_item_exist(focused):
+            focused_entry = dpg.get_item_user_data(focused)
+            if isinstance(focused_entry, FileEntry) and focused_entry.is_dir != want_dirs:
+                dpg.set_value(focused, False)
 
     def _on_key_up(self, sender: Any, app_data: Any, user_data: Any) -> None:
         """Up: move focus to previous row. Alt+Up: navigate to parent."""
@@ -271,6 +284,10 @@ class KeyboardMixin:
         if entry.is_dir:
             if self._config.mode == DialogMode.OPEN_DIRS:
                 self._selected_files = [entry.full_path]
+            else:
+                # Like a click on a folder: drop the name of a file focused
+                # earlier so Open cannot return it.
+                dpg.set_value(self._filename_input, "")
         else:
             self._selected_files = [entry.full_path]
             dpg.set_value(self._filename_input, entry.name)

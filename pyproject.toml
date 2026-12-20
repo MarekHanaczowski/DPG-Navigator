@@ -151,7 +151,9 @@ known-first-party = ["dpg_navigator"]
 # errors from third-party stubs (e.g. numpy's PEP 695 `type` aliases) that only
 # install on the newer interpreters — the target then matches the stub syntax.
 files = ["dpg_navigator"]
-exclude = ["^dpg_navigator/tests/"]
+# Tests are not type-checked, except tests/typecheck/: modules that pin the
+# public API's static types (mypy checks them; nothing runs them).
+exclude = ["^dpg_navigator/tests/(?!typecheck/).+"]
 warn_unused_configs = true
 check_untyped_defs = true
 no_implicit_optional = true

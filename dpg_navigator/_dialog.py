@@ -29,10 +29,9 @@ from . import _platform
 from ._filesystem import (
     DirectoryIndex,
     DirectoryLister,
-    build_selection_list,
     is_archive_virtual_path,
     resolve_archive_selection,
-    typed_name_error,
+    resolve_selection,
 )
 from ._frame_callback import arm_frame_callback, reset_frame_callbacks
 from ._icons import IconRegistry
@@ -80,9 +79,22 @@ class FileDialog(KeyboardMixin):
     - Source code (monospace text preview)
 
     Args:
-        callback: Called with a ``list[str]`` of selected paths on OK.
+        callback: Called on Open with a non-empty ``list[str]`` of existing
+            paths: files in ``OPEN_FILES`` mode, folders in ``OPEN_DIRS``
+            mode (the current folder when nothing is selected). Cancel, Esc
+            and the window's close button never call it. Archive members are
+            passed as extracted temp files.
         config: DialogConfig instance for full configuration.
         **kwargs: Individual config options (alternative to passing config).
+
+    Accepted forms: ``FileDialog(config, callback=None)``,
+    ``FileDialog(callback, **options)`` and
+    ``FileDialog(callback=..., **options)``.
+
+    Raises:
+        TypeError: *config* is combined with keyword options, the callback is
+            neither ``None`` nor callable, or an option has the wrong type.
+        ValueError: An option has an invalid value (see ``DialogConfig``).
 
     Example::
 
@@ -140,6 +152,13 @@ class FileDialog(KeyboardMixin):
     _sidebar_poll_targets: list[FileDialog] = []
     _sidebar_poll_armed: bool = False
 
+    # The three accepted forms, with the implementation's parameter names
+    # (so ``**kwargs`` can never hold ``config`` or ``callback``):
+    # FileDialog(config, callback=None); FileDialog(callback=..., **options);
+    # FileDialog(callback, **options), where the callback arrives in the
+    # ``config`` slot. ``config: None`` and ``callback: None`` keep
+    # FileDialog(config=cfg, modal=False) and FileDialog(callback, cfg) from
+    # type-checking; at runtime both raise TypeError.
     @overload
     def __init__(
         self,
@@ -150,8 +169,16 @@ class FileDialog(KeyboardMixin):
     @overload
     def __init__(
         self,
-        config: SelectionCallback | None = None,
+        config: None = None,
         callback: SelectionCallback | None = None,
+        **kwargs: Any,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
+        config: SelectionCallback,
+        callback: None = None,
         **kwargs: Any,
     ) -> None: ...
 
@@ -161,10 +188,20 @@ class FileDialog(KeyboardMixin):
         callback: SelectionCallback | None = None,
         **kwargs: Any,
     ) -> None:
-        # First positional may be the host callback (FileDialog(on_select)).
-        if config is not None and (callable(config) or not isinstance(config, DialogConfig)):
-            callback = config
-            config = None
+        # Nothing is dropped silently: every rejected combination raises
+        # before any DearPyGui item is created.
+        if config is not None and not isinstance(config, DialogConfig):
+            # FileDialog(on_select, ...): the first positional is the callback.
+            if isinstance(callback, DialogConfig):
+                raise TypeError("pass the config first: FileDialog(config, callback)")
+            if callback is not None:
+                raise TypeError("config must be a DialogConfig")
+            callback, config = config, None
+        if callback is not None and not callable(callback):
+            raise TypeError(f"callback must be callable or None, not {type(callback).__name__}")
+        if config is not None and kwargs:
+            names = ", ".join(sorted(kwargs))
+            raise TypeError(f"pass either config or keyword options, not both (got config and {names})")
 
         # Build config from kwargs if not provided directly.
         # Copy shared configs so tag uniquification cannot mutate the caller's object.
@@ -213,6 +250,7 @@ class FileDialog(KeyboardMixin):
             show_error_cb=self._show_message,
             update_path_input_cb=self._safe_update_path_input,
             update_size_cell_cb=self._safe_update_size_cell,
+            navigated_cb=self._on_navigated,
         )
 
         # Selectable height for table rows
@@ -356,6 +394,20 @@ class FileDialog(KeyboardMixin):
             self._pending_path_input = path
         self._schedule_ui_poll()
 
+    def _on_navigated(self, path: str) -> None:
+        """Every successful navigation empties the file-name field.
+
+        A name clicked or typed in one folder must not be returned joined to
+        another one. ``DialogLogic`` calls this from the thread that
+        navigated: a DearPyGui callback, or ``show()``.
+        """
+        self._clear_filename_input()
+
+    def _clear_filename_input(self) -> None:
+        field = getattr(self, "_filename_input", None)
+        if field is not None and dpg.does_item_exist(field):
+            dpg.set_value(field, "")
+
     def _safe_update_size_cell(self, path: str, txt: str) -> None:
         if self._destroyed:
             return
@@ -393,6 +445,9 @@ class FileDialog(KeyboardMixin):
     def show(self) -> None:
         """Show the window, navigate to the default directory, apply pending drives."""
         self.logic.navigate_to(self.state.current_dir)
+        # Also when that navigation failed (the folder is gone): a name left
+        # in the field from the last time must not be returned.
+        self._clear_filename_input()
         dpg.show_item(self._config.tag)
         self._apply_pending_listing()
         self._apply_pending_sidebar_drives()
@@ -699,7 +754,13 @@ class FileDialog(KeyboardMixin):
                 reset_frame_callbacks()
 
     def change_callback(self, callback: SelectionCallback) -> None:
-        """Change the callback function. Does NOT modify the OK button directly."""
+        """Replace the selection callback; it gets the next Open.
+
+        Raises:
+            TypeError: *callback* is not callable.
+        """
+        if not callable(callback):
+            raise TypeError(f"callback must be callable, not {type(callback).__name__}")
         self._callback = callback
 
     def __enter__(self) -> FileDialog:
@@ -808,28 +869,45 @@ class FileDialog(KeyboardMixin):
 
     # ── Click handling ──────────────────────────────────────────
 
+    def _entry_fits_mode(self, entry: FileEntry) -> bool:
+        """Whether the mode can return *entry*: files in OPEN_FILES, folders in OPEN_DIRS."""
+        return entry.is_dir == (self._config.mode == DialogMode.OPEN_DIRS)
+
+    def _focus_row_of(self, entry: FileEntry) -> None:
+        """Make the row showing *entry* the keyboard focus row."""
+        rows = dpg.get_item_children(self._explorer_table, 1)
+        for rid, ent in self.state.row_entries.items():
+            if ent is entry:
+                try:
+                    self.state.focused_row_index = rows.index(rid)
+                except ValueError:
+                    pass
+                break
+
     def _on_entry_click(self, sender: Any, app_data: Any, user_data: Any) -> None:
-        """Handle click on a file/directory entry (single and multi-select)."""
+        """Handle click on a file/directory entry (single and multi-select).
+
+        Ctrl+click (Cmd on macOS) toggles the entry in a multi-selection. An
+        entry the mode cannot return (a folder in OPEN_FILES) is not added,
+        and the highlight DearPyGui already toggled on is taken back. Without
+        ``multi_selection`` a Ctrl+click is a plain click.
+        """
         entry: FileEntry = user_data
 
-        if _platform.is_mod_key_down():
-            if self._config.multi_selection:
-                if dpg.get_value(sender) is True:
-                    self.state.selected_files.append(entry.full_path)
-                    self.state.selected_elements.append(sender)
-                else:
-                    if entry.full_path in self.state.selected_files:
-                        self.state.selected_files.remove(entry.full_path)
-                    if sender in self.state.selected_elements:
-                        self.state.selected_elements.remove(sender)
-            rows = dpg.get_item_children(self._explorer_table, 1)
-            for rid, ent in self.state.row_entries.items():
-                if ent is entry:
-                    try:
-                        self.state.focused_row_index = rows.index(rid)
-                    except ValueError:
-                        pass
-                    break
+        if _platform.is_mod_key_down() and self._config.multi_selection:
+            if not self._entry_fits_mode(entry):
+                dpg.set_value(sender, False)
+                self._focus_row_of(entry)
+                return
+            if dpg.get_value(sender) is True:
+                self.state.selected_files.append(entry.full_path)
+                self.state.selected_elements.append(sender)
+            else:
+                if entry.full_path in self.state.selected_files:
+                    self.state.selected_files.remove(entry.full_path)
+                if sender in self.state.selected_elements:
+                    self.state.selected_elements.remove(sender)
+            self._focus_row_of(entry)
             self._preview.update(entry if dpg.get_value(sender) else None)
             return
 
@@ -852,6 +930,10 @@ class FileDialog(KeyboardMixin):
                 return
             if self._config.mode == DialogMode.OPEN_DIRS:
                 self.state.selected_files = [entry.full_path]
+            else:
+                # Not a result in OPEN_FILES: drop the name of a file
+                # clicked earlier so Open cannot return it.
+                dpg.set_value(self._filename_input, "")
 
         elif not entry.is_dir:
             ext = os.path.splitext(entry.name)[1].lower()
@@ -867,38 +949,38 @@ class FileDialog(KeyboardMixin):
                 self._return_selection()
                 return
 
-        rows = dpg.get_item_children(self._explorer_table, 1)
-        for rid, ent in self.state.row_entries.items():
-            if ent is entry:
-                try:
-                    self.state.focused_row_index = rows.index(rid)
-                except ValueError:
-                    pass
-                break
-
+        self._focus_row_of(entry)
         self._preview.update(entry)
 
     # ── Selection & return ──────────────────────────────────────
 
     def _return_selection(self) -> None:
-        """Invoke callback with selected files and hide the dialog.
+        """Hand the selection to the callback and hide the dialog.
 
-        Archive virtual paths (``archive|/inner``) are extracted to the
-        session temp dir first. Extraction failure leaves the dialog open.
+        ``resolve_selection`` applies the callback contract: the callback
+        only ever gets a non-empty list of existing paths that fit the mode.
+        A folder named in the file-name field in OPEN_FILES mode is opened
+        instead; a rejected selection or name shows a message and keeps the
+        dialog open; with nothing to return nothing happens. Archive virtual
+        paths (``archive|/inner``) are extracted to the session temp dir
+        first, and an extraction failure also keeps the dialog open.
         """
         typed_name = dpg.get_value(self._filename_input) or ""
-        if not self.state.selected_files:
-            name_error = typed_name_error(typed_name, self.state.current_dir)
-            if name_error is not None:
-                # Rejected typed name: explain why and keep the dialog open
-                # instead of returning an empty selection.
-                self._show_message("Invalid file name", name_error)
-                return
-        selection = build_selection_list(
+        outcome = resolve_selection(
             self.state.selected_files,
             typed_name,
             self.state.current_dir,
+            self._config.mode,
         )
+        if outcome.error is not None:
+            self._show_message(*outcome.error)
+            return
+        if outcome.navigate_to is not None:
+            self.logic.navigate_to(outcome.navigate_to)
+            return
+        if not outcome.paths:
+            return
+        selection = list(outcome.paths)
 
         needs_extract = any(is_archive_virtual_path(path) for path in selection)
         original_title = None
@@ -926,11 +1008,14 @@ class FileDialog(KeyboardMixin):
             )
             return
 
+        # Reset before the callback runs, so a callback that raises or
+        # reopens the dialog starts from an empty selection and name.
+        self.state.selected_files.clear()
+        self.state.selected_elements.clear()
+        self._clear_filename_input()
         self.hide()
         if self._callback is not None:
             self._callback(resolved)
-        self.state.selected_files.clear()
-        self.state.selected_elements.clear()
 
     def _on_ok(self, sender: Any, app_data: Any, user_data: Any) -> None:
         """Handle OK button click — returns current selection."""
