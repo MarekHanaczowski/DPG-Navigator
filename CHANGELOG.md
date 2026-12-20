@@ -12,6 +12,30 @@ All notable changes to this project will be documented in this file.
 - Use as a context manager (`with FileDialog(...) as fd:`, which calls
   `destroy()` on exit) is part of the documented public API. The README
   states that `destroy()` must run before `dpg.destroy_context()`.
+- **Breaking:** Every `bool` field of `DialogConfig` must be a `bool`; any
+  other value raises `TypeError`. Before, `trusted_html_preview="false"` was
+  truthy and turned trusted HTML previews on (likewise `modal="no"` or
+  `allow_drag="False"`).
+- **Breaking:** `FileDialog(...)` raises `TypeError` instead of dropping an
+  argument: when `config` is combined with keyword options
+  (`FileDialog(config=cfg, modal=False)` ignored `modal`), when the arguments
+  are swapped (`FileDialog(on_select, cfg)` ignored `cfg`), and when the
+  callback is neither `None` nor callable (`FileDialog("x")` failed only when
+  Open was pressed). `change_callback()` rejects a non-callable.
+- **Breaking:** The callback contract is enforced and documented in the
+  README ("Callback contract"): the callback gets a non-empty `list[str]` of
+  existing paths that fit the mode.
+  - In `OPEN_FILES`, Ctrl+click and Ctrl+A no longer select folders. A typed
+    name or absolute path must be an existing file: a folder is opened
+    instead, and a missing file shows "File not found" and keeps the dialog
+    open. Open with nothing selected or typed does nothing instead of calling
+    `callback([])`.
+  - In `OPEN_DIRS`, Open with nothing selected returns the current folder
+    instead of `[]`, and a typed name must be an existing folder.
+- `SelectionCallback` takes its argument positional-only, so a callback such
+  as `def on_select(selected_files: list[str]) -> None` (the README example)
+  type-checks; mypy rejected it before. The `FileDialog` overloads also
+  reject `FileDialog(config=cfg, modal=False)` and `FileDialog(on_select, cfg)`.
 
 ### Fixed
 
@@ -43,6 +67,20 @@ All notable changes to this project will be documented in this file.
   while the last dialog closes) no longer swallows the stop signals of the
   next worker pool. Before, each later `destroy()` blocked for 2 s and left
   one more worker thread alive per create/destroy cycle.
+- The file-name field kept a file's name after navigation: clicking `a.txt`,
+  opening `sub` and pressing Open returned the non-existent `sub/a.txt`, also
+  after reopening the dialog. The field is now emptied on every navigation,
+  on `show()`, after a successful return, and when a folder is clicked in
+  `OPEN_FILES`.
+- `OPEN_DIRS` inside an archive reported "Could not extract … encrypted,
+  corrupted …"; it now says that folders inside an archive cannot be selected.
+- A selected file deleted after the folder was listed was passed to the
+  callback; Open now reports it and keeps the dialog open.
+- Ctrl+click with `multi_selection=False` highlighted a row without selecting
+  it; it now acts as a plain click.
+- The selection and the file-name field are reset before the callback runs,
+  so a callback that raises or reopens the dialog no longer sees the old
+  selection.
 
 ### Security
 

@@ -129,10 +129,15 @@ can trail the first stable release.
   backwards-compatible addition for a minor release.
 - **Optional pixel budget** for HTML/Office renders beyond the existing
   `_MAX_RENDER_W`/`_RENDER_H` caps, if a real case needs it.
+- **Save mode:** both modes return only existing paths (see the README's
+  callback contract). A save mode, where the user types the name of a file
+  that does not exist yet, would be a new `DialogMode` member: an additive
+  feature for a minor release.
 
 ## Explicitly out of scope (non-issues)
 - **ZipSlip check:** the current `realpath` + `startswith(root + os.sep)` guard
   is correct; `commonpath` is only marginally more idiomatic.
-- **`build_selection_list` path escape:** returning an absolute/`..` path typed
-  by the user is standard file-dialog behaviour; validation belongs to the
-  caller of the selection callback.
+- **`build_selection_list` path escape:** returning an absolute path typed by
+  the user, outside the current folder, is standard file-dialog behaviour. The
+  dialog only checks that it exists and fits the mode; any other policy
+  belongs to the caller of the selection callback.

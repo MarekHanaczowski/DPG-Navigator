@@ -9,7 +9,8 @@ from __future__ import annotations
 import os
 import time
 import zipfile
-from unittest.mock import MagicMock, patch
+from contextlib import contextmanager
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 
@@ -20,7 +21,7 @@ from dpg_navigator._filesystem import (
     build_selection_list,
     validate_folder_name,
 )
-from dpg_navigator._types import DialogConfig, FileEntry
+from dpg_navigator._types import DialogConfig, DialogMode, FileEntry
 from dpg_navigator.dialog._state import DialogState
 from dpg_navigator.dialog._ui import DialogUIBuilder
 
@@ -334,22 +335,36 @@ class TestFileDialogArchiveSelection:
         assert "path separator" in status
 
     def test_valid_typed_name_returns_path(self, tmp_path):
+        (tmp_path / "report.txt").write_text("x")
+        dialog = self._dialog(tmp_path, [])
+        with patch("dpg_navigator._dialog.dpg") as mock_dpg:
+            mock_dpg.get_value.return_value = "report.txt"
+            mock_dpg.does_item_exist.return_value = True
+            dialog._return_selection()
+        dialog.hide.assert_called_once()
+        dialog._callback.assert_called_once_with([os.path.join(str(tmp_path), "report.txt")])
+
+    def test_typed_name_of_a_missing_file_keeps_dialog_open(self, tmp_path):
         dialog = self._dialog(tmp_path, [])
         with patch("dpg_navigator._dialog.dpg") as mock_dpg:
             mock_dpg.get_value.return_value = "new_report.txt"
             mock_dpg.does_item_exist.return_value = True
             dialog._return_selection()
-        dialog.hide.assert_called_once()
-        dialog._callback.assert_called_once_with([os.path.join(str(tmp_path), "new_report.txt")])
+            status = mock_dpg.set_value.call_args[0][1]
+        dialog.hide.assert_not_called()
+        dialog._callback.assert_not_called()
+        assert status.startswith("File not found: ")
+        assert os.path.join(str(tmp_path), "new_report.txt") in status
 
-    def test_empty_typed_name_still_returns_empty_selection(self, tmp_path):
+    def test_nothing_selected_or_typed_does_nothing(self, tmp_path):
         dialog = self._dialog(tmp_path, [])
         with patch("dpg_navigator._dialog.dpg") as mock_dpg:
             mock_dpg.get_value.return_value = ""
             mock_dpg.does_item_exist.return_value = True
             dialog._return_selection()
-        dialog.hide.assert_called_once()
-        dialog._callback.assert_called_once_with([])
+        dialog.hide.assert_not_called()
+        dialog._callback.assert_not_called()
+        mock_dpg.set_value.assert_not_called()
 
     def test_member_within_limit_invokes_callback(self, tmp_path):
         archive_path = tmp_path / "ok.zip"
@@ -758,3 +773,377 @@ class TestDialogCompatibilityAdapters:
         assert dialog.state.current_dir == "/tmp"
         assert dialog.state.focused_row_index == 2
         assert dialog.state.last_clicked_element == 11
+
+
+# ── Construction contract ───────────────────────────────────────
+
+
+def _on_select(paths: list[str]) -> None:
+    """A host callback."""
+
+
+_CONFIG = DialogConfig(title="From config", tag="ctor_contract")
+
+
+@contextmanager
+def _headless_construction():
+    """Run the real ``FileDialog.__init__`` with every DearPyGui collaborator mocked."""
+    count = FileDialog._instance_count
+    with (
+        patch("dpg_navigator._dialog.dpg") as mock_dpg,
+        patch("dpg_navigator._dialog.PreviewPanel"),
+        patch("dpg_navigator._dialog.IconRegistry"),
+        patch("dpg_navigator._dialog.DialogUIBuilder"),
+        patch("dpg_navigator._dialog.JobManager"),
+        patch.object(FileDialog, "_ensure_ui_pump"),
+    ):
+        mock_dpg.does_item_exist.return_value = False
+        try:
+            yield mock_dpg
+        finally:
+            FileDialog._instance_count = count
+
+
+class TestConstructionContract:
+    """``FileDialog(...)`` never drops an argument silently."""
+
+    @pytest.mark.parametrize(
+        ("build", "title", "callback"),
+        [
+            pytest.param(lambda: FileDialog(), "File Dialog", None, id="nothing"),
+            pytest.param(lambda: FileDialog(_on_select), "File Dialog", _on_select, id="callback"),
+            pytest.param(lambda: FileDialog(_CONFIG), "From config", None, id="config"),
+            pytest.param(lambda: FileDialog(_CONFIG, _on_select), "From config", _on_select, id="config-callback"),
+            pytest.param(
+                lambda: FileDialog(config=_CONFIG, callback=_on_select),
+                "From config",
+                _on_select,
+                id="keywords",
+            ),
+            pytest.param(
+                lambda: FileDialog(callback=_on_select, title="Options"),
+                "Options",
+                _on_select,
+                id="callback-keyword-options",
+            ),
+            pytest.param(
+                lambda: FileDialog(_on_select, title="Options"),
+                "Options",
+                _on_select,
+                id="callback-positional-options",
+            ),
+        ],
+    )
+    def test_accepted_forms(self, build, title, callback):
+        with _headless_construction():
+            dialog = build()
+        assert dialog._config.title == title
+        assert dialog._callback is callback
+        # Every navigation reaches the dialog, which empties the file-name field.
+        assert dialog.logic.navigated == dialog._on_navigated
+
+    @pytest.mark.parametrize(
+        ("build", "message"),
+        [
+            pytest.param(lambda: FileDialog(config=_CONFIG, modal=False), "not both", id="config-and-options"),
+            pytest.param(lambda: FileDialog(_CONFIG, title="x"), "not both", id="positional-config-and-options"),
+            pytest.param(lambda: FileDialog(_on_select, _CONFIG), "config first", id="swapped"),
+            pytest.param(lambda: FileDialog(_on_select, _on_select), "must be a DialogConfig", id="two-callbacks"),
+            pytest.param(lambda: FileDialog("not a function"), "callable", id="string"),
+            pytest.param(lambda: FileDialog(callback="x"), "callable", id="string-keyword"),
+            pytest.param(lambda: FileDialog(_CONFIG, 42), "callable", id="config-and-number"),
+            pytest.param(lambda: FileDialog(modal="no"), "modal must be a bool", id="string-bool-option"),
+        ],
+    )
+    def test_rejected_forms_raise_before_any_dpg_item(self, build, message):
+        with _headless_construction() as mock_dpg, pytest.raises(TypeError, match=message):
+            build()
+        mock_dpg.does_item_exist.assert_not_called()
+
+
+class TestChangeCallback:
+    def test_rejects_non_callable(self):
+        dialog = FileDialog.__new__(FileDialog)
+        dialog._callback = _on_select
+        for bad in ("on_select", None, 3):
+            with pytest.raises(TypeError, match="callable"):
+                dialog.change_callback(bad)  # type: ignore[arg-type]
+        assert dialog._callback is _on_select
+
+    def test_replaces_callback(self):
+        dialog = FileDialog.__new__(FileDialog)
+        dialog._callback = None
+        dialog.change_callback(_on_select)
+        assert dialog._callback is _on_select
+
+
+# ── Callback contract ───────────────────────────────────────────
+
+_FILENAME = 8
+_STATUS = 9
+
+
+def _contract_dialog(tmp_path, mode=DialogMode.OPEN_FILES, selected=None, current=None) -> FileDialog:
+    dialog = FileDialog.__new__(FileDialog)
+    dialog.state = DialogState()
+    dialog.state.selected_files = list(selected or [])
+    dialog.state.selected_elements = [77] if selected else []
+    dialog.state.current_dir = str(current or tmp_path)
+    dialog._callback = MagicMock()
+    dialog._filename_input = _FILENAME
+    dialog._status_label = _STATUS
+    dialog._config = DialogConfig(modal=True, tag="contract_test", mode=mode)
+    dialog.logic = MagicMock()
+    dialog.hide = MagicMock()  # type: ignore[method-assign]
+    return dialog
+
+
+class TestReturnSelectionContract:
+    """The callback gets a non-empty list of existing paths that fit the mode."""
+
+    def _press_open(self, dialog: FileDialog, typed: str = "") -> MagicMock:
+        with patch("dpg_navigator._dialog.dpg") as mock_dpg:
+            mock_dpg.get_value.return_value = typed
+            mock_dpg.does_item_exist.return_value = True
+            mock_dpg.get_item_label.return_value = "File Dialog"
+            dialog._return_selection()
+        return mock_dpg
+
+    def test_open_dirs_with_nothing_selected_returns_current_folder(self, tmp_path):
+        dialog = _contract_dialog(tmp_path, DialogMode.OPEN_DIRS)
+        mock_dpg = self._press_open(dialog)
+        dialog._callback.assert_called_once_with([str(tmp_path)])
+        dialog.hide.assert_called_once()
+        mock_dpg.set_value.assert_called_once_with(_FILENAME, "")
+
+    def test_open_dirs_inside_an_archive_explains_instead_of_extracting(self, tmp_path):
+        archive_path = tmp_path / "pack.zip"
+        with zipfile.ZipFile(archive_path, "w") as zf:
+            zf.writestr("docs/a.txt", "a")
+        for selected in ([], [f"{archive_path}|/docs"]):
+            dialog = _contract_dialog(tmp_path, DialogMode.OPEN_DIRS, selected, current=f"{archive_path}|/")
+            mock_dpg = self._press_open(dialog)
+            status = mock_dpg.set_value.call_args[0][1]
+            assert status == "Not supported: Folders inside an archive cannot be selected."
+            dialog._callback.assert_not_called()
+            dialog.hide.assert_not_called()
+
+    def test_typed_folder_in_open_files_is_opened(self, tmp_path):
+        (tmp_path / "sub").mkdir()
+        dialog = _contract_dialog(tmp_path)
+        self._press_open(dialog, "sub")
+        dialog.logic.navigate_to.assert_called_once_with(os.path.join(str(tmp_path), "sub"))
+        dialog._callback.assert_not_called()
+        dialog.hide.assert_not_called()
+
+    def test_typed_absolute_folder_in_open_files_is_opened(self, tmp_path):
+        (tmp_path / "sub").mkdir()
+        dialog = _contract_dialog(tmp_path / "sub")
+        self._press_open(dialog, str(tmp_path))
+        dialog.logic.navigate_to.assert_called_once_with(str(tmp_path))
+        dialog._callback.assert_not_called()
+
+    def test_selected_folder_in_open_files_is_not_returned(self, tmp_path):
+        (tmp_path / "sub").mkdir()
+        dialog = _contract_dialog(tmp_path, selected=[str(tmp_path / "sub")])
+        mock_dpg = self._press_open(dialog)
+        assert mock_dpg.set_value.call_args[0][1].startswith("Not a file: ")
+        dialog._callback.assert_not_called()
+
+    def test_selection_and_name_are_reset_before_the_callback_runs(self, tmp_path):
+        (tmp_path / "a.txt").write_text("a")
+        dialog = _contract_dialog(tmp_path, selected=[str(tmp_path / "a.txt")])
+        seen: dict[str, object] = {}
+
+        def callback(paths: list[str]) -> None:
+            seen["paths"] = paths
+            seen["selected"] = list(dialog.state.selected_files)
+            seen["elements"] = list(dialog.state.selected_elements)
+            seen["hidden"] = dialog.hide.called
+
+        dialog._callback = callback
+        mock_dpg = self._press_open(dialog, "a.txt")
+        assert seen == {"paths": [str(tmp_path / "a.txt")], "selected": [], "elements": [], "hidden": True}
+        mock_dpg.set_value.assert_called_once_with(_FILENAME, "")
+
+    def test_cancel_hides_without_callback(self, tmp_path):
+        dialog = _contract_dialog(tmp_path)
+        dialog._on_cancel(None, None, None)
+        dialog.hide.assert_called_once()
+        dialog._callback.assert_not_called()
+
+    def test_escape_hides_without_callback(self, tmp_path):
+        dialog = _contract_dialog(tmp_path)
+        with patch.object(FileDialog, "_is_dialog_active", return_value=True):
+            dialog._on_key_escape(None, None, None)
+        dialog.hide.assert_called_once()
+        dialog._callback.assert_not_called()
+
+
+class TestFileNameFieldIsCleared:
+    """A name picked in one folder is never returned joined to another."""
+
+    def test_navigation_clears_the_field(self):
+        dialog = FileDialog.__new__(FileDialog)
+        dialog._filename_input = _FILENAME
+        with patch("dpg_navigator._dialog.dpg") as mock_dpg:
+            mock_dpg.does_item_exist.return_value = True
+            dialog._on_navigated("/elsewhere")
+        mock_dpg.set_value.assert_called_once_with(_FILENAME, "")
+
+    def test_navigation_before_the_ui_exists_is_harmless(self):
+        dialog = FileDialog.__new__(FileDialog)
+        with patch("dpg_navigator._dialog.dpg") as mock_dpg:
+            dialog._on_navigated("/elsewhere")
+        mock_dpg.set_value.assert_not_called()
+
+    def test_show_clears_the_field_even_when_navigation_fails(self, tmp_path):
+        dialog = _contract_dialog(tmp_path)
+        dialog._destroyed = False
+        dialog._pending_listing = None
+        dialog._pending_listing_gen = None
+        dialog._pending_sidebar_drives = None
+        dialog._awaiting_sidebar_drives = False
+        dialog._pending_size_updates = []
+        dialog._pending_path_input = None
+        dialog._path_input = 10
+        with patch("dpg_navigator._dialog.dpg") as mock_dpg, patch.object(FileDialog, "_ensure_ui_pump"):
+            mock_dpg.does_item_exist.return_value = True
+            dialog.show()  # logic is a mock: the navigation reports nothing
+        mock_dpg.set_value.assert_called_once_with(_FILENAME, "")
+
+
+# ── Click and keyboard selection by mode ────────────────────────
+
+_DIR = FileEntry("sub", "/root/sub", True, None, 1.0, False)
+_FILE = FileEntry("a.txt", "/root/a.txt", False, 1, 1.0, False)
+_CELL = 55
+
+
+def _click_dialog(mode=DialogMode.OPEN_FILES, multi_selection=True) -> FileDialog:
+    dialog = FileDialog.__new__(FileDialog)
+    dialog._config = DialogConfig(tag="click_test", mode=mode, multi_selection=multi_selection)
+    dialog.state = DialogState()
+    dialog.logic = MagicMock()
+    dialog._preview = MagicMock()
+    dialog._explorer_table = 7
+    dialog._filename_input = _FILENAME
+    return dialog
+
+
+def _click(dialog: FileDialog, entry: FileEntry, *, ctrl: bool, toggled_on: bool = True) -> MagicMock:
+    with (
+        patch("dpg_navigator._dialog.dpg") as mock_dpg,
+        patch("dpg_navigator._dialog._platform.is_mod_key_down", return_value=ctrl),
+    ):
+        mock_dpg.get_value.return_value = toggled_on  # DearPyGui toggles before the callback
+        mock_dpg.get_item_children.return_value = []
+        dialog._on_entry_click(_CELL, None, entry)
+    return mock_dpg
+
+
+class TestEntryClickByMode:
+    def test_ctrl_click_on_folder_in_open_files_is_not_selected(self):
+        dialog = _click_dialog()
+        mock_dpg = _click(dialog, _DIR, ctrl=True)
+        assert dialog.state.selected_files == []
+        assert dialog.state.selected_elements == []
+        mock_dpg.set_value.assert_called_once_with(_CELL, False)  # highlight taken back
+        dialog._preview.update.assert_not_called()
+
+    def test_ctrl_click_on_file_in_open_files_is_selected(self):
+        dialog = _click_dialog()
+        _click(dialog, _FILE, ctrl=True)
+        assert dialog.state.selected_files == [_FILE.full_path]
+        assert dialog.state.selected_elements == [_CELL]
+
+    def test_ctrl_click_on_folder_in_open_dirs_is_selected(self):
+        dialog = _click_dialog(DialogMode.OPEN_DIRS)
+        _click(dialog, _DIR, ctrl=True)
+        assert dialog.state.selected_files == [_DIR.full_path]
+
+    def test_ctrl_click_without_multi_selection_is_a_plain_click(self):
+        dialog = _click_dialog(multi_selection=False)
+        dialog.state.selected_files = ["/root/old.txt"]
+        mock_dpg = _click(dialog, _FILE, ctrl=True)
+        assert dialog.state.selected_files == [_FILE.full_path]
+        mock_dpg.set_value.assert_any_call(_FILENAME, "a.txt")
+
+    def test_click_on_folder_in_open_files_clears_the_file_name(self):
+        dialog = _click_dialog()
+        mock_dpg = _click(dialog, _DIR, ctrl=False)
+        mock_dpg.set_value.assert_any_call(_FILENAME, "")
+        assert dialog.state.selected_files == []
+
+    def test_click_on_folder_in_open_dirs_selects_it(self):
+        dialog = _click_dialog(DialogMode.OPEN_DIRS)
+        mock_dpg = _click(dialog, _DIR, ctrl=False)
+        assert dialog.state.selected_files == [_DIR.full_path]
+        assert call(_FILENAME, "") not in mock_dpg.set_value.call_args_list
+
+
+def _keyboard_dialog(mode: DialogMode) -> FileDialog:
+    dialog = FileDialog.__new__(FileDialog)
+    dialog._config = DialogConfig(tag="kb_mode", mode=mode)
+    dialog.state = DialogState()
+    dialog.logic = MagicMock()
+    dialog._preview = MagicMock()
+    dialog._explorer_table = 1
+    dialog._finish_pending_rows = MagicMock()  # type: ignore[method-assign]
+    dialog._filename_input = _FILENAME
+    for name in ("_path_input", "_new_folder_input", "_search_input"):
+        setattr(dialog, name, None)
+    return dialog
+
+
+# table 1 -> rows 10 (sub/), 20 (a.txt), 30 (b.txt); each row: Name group + a cell
+_B_FILE = FileEntry("b.txt", "/root/b.txt", False, 1, 1.0, False)
+_CHILDREN = {1: [10, 20, 30], 10: [11, 12], 20: [21, 22], 30: [31, 32], 11: [13]}
+_USER_DATA = {12: _DIR, 13: _DIR, 22: _FILE, 32: _B_FILE}
+
+
+class TestKeyboardSelectionByMode:
+    def _select_all(self, dialog: FileDialog) -> MagicMock:
+        with patch("dpg_navigator._keyboard.dpg") as mock_dpg, patch("dpg_navigator._keyboard._platform") as plat:
+            mock_dpg.does_item_exist.return_value = True
+            mock_dpg.is_item_shown.return_value = True
+            mock_dpg.get_active_window.return_value = "kb_mode"
+            mock_dpg.is_item_active.return_value = False
+            mock_dpg.get_item_children.side_effect = lambda item, slot: _CHILDREN.get(item, [])
+            mock_dpg.get_item_user_data.side_effect = _USER_DATA.get
+            plat.is_mod_key_down.return_value = True
+            dialog._on_key_a(None, None, None)
+        return mock_dpg
+
+    def test_ctrl_a_in_open_files_selects_files_only(self):
+        dialog = _keyboard_dialog(DialogMode.OPEN_FILES)
+        dialog.state.last_clicked_element = 13  # the folder row was clicked first
+        mock_dpg = self._select_all(dialog)
+        assert dialog.state.selected_files == [_FILE.full_path, _B_FILE.full_path]
+        assert call(12, True) not in mock_dpg.set_value.call_args_list
+        mock_dpg.set_value.assert_any_call(22, True)
+        mock_dpg.set_value.assert_any_call(32, True)
+        mock_dpg.set_value.assert_any_call(13, False)  # its highlight no longer looks selected
+
+    def test_ctrl_a_in_open_dirs_selects_folders_only(self):
+        dialog = _keyboard_dialog(DialogMode.OPEN_DIRS)
+        dialog.state.last_clicked_element = 13
+        mock_dpg = self._select_all(dialog)
+        assert dialog.state.selected_files == [_DIR.full_path]
+        mock_dpg.set_value.assert_called_once_with(12, True)
+
+    @pytest.mark.parametrize("mode", [DialogMode.OPEN_FILES, DialogMode.OPEN_DIRS])
+    def test_arrow_onto_a_folder(self, mode):
+        dialog = _keyboard_dialog(mode)
+        dialog.state.row_entries = {10: _DIR}
+        with patch("dpg_navigator._keyboard.dpg") as mock_dpg:
+            mock_dpg.get_item_children.side_effect = lambda item, slot: {1: [10], 10: [12]}.get(item, [])
+            mock_dpg.get_item_user_data.side_effect = _USER_DATA.get
+            mock_dpg.does_item_exist.return_value = False
+            dialog._select_row_by_index(0)
+        if mode is DialogMode.OPEN_FILES:
+            assert dialog.state.selected_files == []
+            mock_dpg.set_value.assert_any_call(_FILENAME, "")
+        else:
+            assert dialog.state.selected_files == [_DIR.full_path]
+            assert call(_FILENAME, "") not in mock_dpg.set_value.call_args_list

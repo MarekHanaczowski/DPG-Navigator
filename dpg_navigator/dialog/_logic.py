@@ -37,6 +37,8 @@ class DialogLogic:
         show_error_cb: Callable[[str, str], None],
         update_path_input_cb: Callable[[str], None],
         update_size_cell_cb: Callable[[str, str], None],
+        *,
+        navigated_cb: Callable[[str], None] | None = None,
     ) -> None:
         self.state = state
         self.config = config
@@ -44,6 +46,9 @@ class DialogLogic:
         self.show_error = show_error_cb
         self.update_path_input = update_path_input_cb
         self.update_size_cell = update_size_cell_cb
+        # Called with the new folder after every successful navigation, on
+        # the thread that navigated (a DearPyGui callback, or show()).
+        self.navigated = navigated_cb
 
         self._dir_index = DirectoryIndex()
         # Serializes every publish of listing/search results with the two
@@ -114,8 +119,7 @@ class DialogLogic:
                 self.update_path_input(self.state.current_dir)
                 return
             resolved = f"{resolved_archive}|/{virtual_inner}" if virtual_inner else f"{resolved_archive}|/"
-            self.state.navigate(resolved)
-            self.refresh_listing()
+            self._enter(resolved)
             return
 
         resolved = (
@@ -146,7 +150,17 @@ class DialogLogic:
             self.update_path_input(self.state.current_dir)
             return
 
-        self.state.navigate(resolved)
+        self._enter(resolved)
+
+    def _enter(self, path: str) -> None:
+        """Make the validated *path* the current folder and list it.
+
+        Every navigation (folder, parent, back, path box, sidebar, archive)
+        ends here, so ``navigated`` sees each one exactly once.
+        """
+        self.state.navigate(path)
+        if self.navigated is not None:
+            self.navigated(path)
         self.refresh_listing()
 
     def _create_new_folder(self, name: str) -> None:

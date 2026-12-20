@@ -8,7 +8,7 @@ from __future__ import annotations
 
 # MIT licensed
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from enum import Enum, auto
 from typing import Protocol
 
@@ -28,9 +28,15 @@ class StyleVariant(Enum):
 
 
 class SelectionCallback(Protocol):
-    """Host callback invoked with the list of selected filesystem paths."""
+    """Host callback invoked with the list of selected filesystem paths.
 
-    def __call__(self, paths: list[str]) -> None: ...
+    The list is never empty and holds paths that exist: files in
+    ``OPEN_FILES`` mode, folders in ``OPEN_DIRS`` mode. The parameter is
+    positional-only, so the host may name it anything
+    (``def on_select(selected_files: list[str]) -> None``).
+    """
+
+    def __call__(self, paths: list[str], /) -> None: ...
 
 
 def _require_positive_int(name: str, value: object) -> None:
@@ -85,7 +91,9 @@ class DialogConfig:
         width: Initial window width in pixels.
         height: Initial window height in pixels.
         min_size: Minimum (width, height) the user can resize to.
-        mode: OPEN_FILES shows files and folders; OPEN_DIRS shows only folders.
+        mode: OPEN_FILES lists files and folders and returns files only;
+            OPEN_DIRS lists and returns folders only (Open with nothing
+            selected returns the current folder).
         default_path: Starting directory (None = current working directory).
         filter_list: Extensions shown in filter combo (None = built-in ~180 exts,
             [] = empty combo).
@@ -111,6 +119,10 @@ class DialogConfig:
         custom_dirs: Extra sidebar shortcuts below the standard locations.
             List of (label, path) tuples, e.g.
             ``[("Projects", "D:/Projects")]``.
+
+    Every ``bool`` field must be an actual ``bool``: a string such as
+    ``"false"`` is truthy and would silently enable the option, so it raises
+    ``TypeError`` instead.
     """
 
     title: str = "File Dialog"
@@ -141,6 +153,9 @@ class DialogConfig:
             raise ValueError("title must be a non-empty string")
         if not isinstance(self.tag, str) or not self.tag.strip():
             raise ValueError("tag must be a non-empty string")
+        for name in _BOOL_FIELDS:
+            if not isinstance(getattr(self, name), bool):
+                raise TypeError(f"{name} must be a bool")
         _require_positive_int("width", self.width)
         _require_positive_int("height", self.height)
         _require_positive_int("preview_width", self.preview_width)
@@ -186,6 +201,14 @@ class DialogConfig:
                     or "\0" in item[1]
                 ):
                     raise ValueError("custom_dirs entries must be (non-empty label, non-empty path)")
+
+
+_BOOL_FIELDS: tuple[str, ...] = tuple(spec.name for spec in fields(DialogConfig) if spec.type in ("bool", bool))
+"""Names of the ``DialogConfig`` fields annotated ``bool``, checked in ``__post_init__``.
+
+Read from the annotations (strings under ``from __future__ import
+annotations``), so a new ``bool`` field is validated without editing a list.
+"""
 
 
 # Deduplicated default filter list
