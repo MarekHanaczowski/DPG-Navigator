@@ -468,6 +468,55 @@ class TestJobsStayOffDearPyGui:
         texture = mock_dpg.add_static_texture.call_args.kwargs
         assert (texture["width"], texture["height"]) == (460, 230)
 
+    def test_pptx_picture_used_on_many_slides_gets_one_texture(self, tmp_path):
+        pptx = pytest.importorskip("pptx")
+        image = pytest.importorskip("PIL.Image")
+        from pptx.util import Inches
+
+        from dpg_navigator.renderers.document import _PPTX_IMAGE_OMITTED, DocumentRenderer
+
+        def png(color: tuple[int, int, int]) -> io.BytesIO:
+            buf = io.BytesIO()
+            image.new("RGB", (100, 100), color).save(buf, "PNG")
+            buf.seek(0)
+            return buf
+
+        prs = pptx.Presentation()
+        for color in [(1, 0, 0)] * 6 + [(0, 1, 0), (0, 0, 1)]:
+            slide = prs.slides.add_slide(prs.slide_layouts[6])
+            slide.shapes.add_picture(png(color), Inches(1), Inches(1), width=Inches(1))
+        path = tmp_path / "deck.pptx"
+        prs.save(path)
+
+        renderer = DocumentRenderer(lambda p, o: (None, False))
+        ctx = _ctx()
+        registry = MagicMock(return_value="panel_textures")
+        ctx.texture_registry = registry
+        # Room for two 100x100 pictures: the third distinct one is left out.
+        with patch("dpg_navigator._preview_presentation.PPTX_PREVIEW_MAX_IMAGE_PIXELS", 25_000):
+            finish = _run_job_only(renderer, _entry("deck.pptx", str(path)), "document", ctx)
+        with patch("dpg_navigator.renderers.document.dpg") as mock_dpg:
+            mock_dpg.does_item_exist.return_value = False
+            mock_dpg.add_static_texture.side_effect = [101, 102]
+            finish()
+
+        assert mock_dpg.add_static_texture.call_count == 2
+        assert all(call.kwargs["parent"] == "panel_textures" for call in mock_dpg.add_static_texture.call_args_list)
+        shown = [call.args[0] for call in mock_dpg.add_image.call_args_list]
+        assert shown == [101] * 6 + [102]
+        placeholders = [call for call in mock_dpg.add_text.call_args_list if call.args[0] == _PPTX_IMAGE_OMITTED]
+        assert len(placeholders) == 1
+        assert ctx.pptx_textures == [101, 102]
+
+        # Showing the presentation again replaces its textures instead of adding more.
+        with patch("dpg_navigator.renderers.document.dpg") as mock_dpg:
+            mock_dpg.does_item_exist.return_value = True
+            mock_dpg.add_static_texture.side_effect = [201, 202]
+            finish()
+        deleted = [call.args[0] for call in mock_dpg.delete_item.call_args_list if call.args[0] in (101, 102)]
+        assert deleted == [101, 102]
+        assert ctx.pptx_textures == [201, 202]
+
 
 # ── Failed loads show an error instead of an empty (or stuck) panel ──
 

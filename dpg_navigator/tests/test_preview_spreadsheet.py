@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import gc
+import os
+import zipfile
 from unittest.mock import patch
 
 import pytest
@@ -40,8 +43,16 @@ class _Workbook:
         self.closed = True
 
 
+@pytest.fixture
+def book(tmp_path):
+    """A file for the loader to open; the fake workbook loaders ignore its bytes."""
+    path = tmp_path / "book.xlsx"
+    path.write_bytes(b"PK")
+    return str(path)
+
+
 class TestLoadExcelTable:
-    def test_loads_selected_sheet_with_bounds(self):
+    def test_loads_selected_sheet_with_bounds(self, book):
         summary = _Sheet("Summary", [("unused",)])
         data = _Sheet(
             "Data",
@@ -55,7 +66,7 @@ class TestLoadExcelTable:
         workbook = _Workbook([summary, data], active=summary)
 
         table = load_excel_table(
-            "book.xlsx",
+            book,
             sheet_name="Data",
             max_rows=2,
             max_cols=2,
@@ -70,13 +81,13 @@ class TestLoadExcelTable:
         assert workbook.closed is True
         assert data.yielded == 4
 
-    def test_does_not_scan_past_row_bound(self):
+    def test_does_not_scan_past_row_bound(self, book):
         many = [("h1", "h2")] + [(i, i) for i in range(1000)]
         data = _Sheet("Data", many)
         workbook = _Workbook([data], active=data)
 
         table = load_excel_table(
-            "big.xlsx",
+            book,
             sheet_name="Data",
             max_rows=5,
             max_cols=2,
@@ -88,7 +99,7 @@ class TestLoadExcelTable:
         assert table.status == "Sheet: Data | 5+ rows \u00d7 2 cols | (showing first 5 rows)"
         assert workbook.closed is True
 
-    def test_exact_count_when_sheet_fits_bound(self):
+    def test_exact_count_when_sheet_fits_bound(self, book):
         data = _Sheet(
             "Data",
             [
@@ -100,7 +111,7 @@ class TestLoadExcelTable:
         workbook = _Workbook([data], active=data)
 
         table = load_excel_table(
-            "small.xlsx",
+            book,
             sheet_name="Data",
             max_rows=10,
             max_cols=10,
@@ -112,11 +123,11 @@ class TestLoadExcelTable:
         assert table.status == "Sheet: Data | 2 rows \u00d7 2 cols"
         assert workbook.closed is True
 
-    def test_empty_workbook_returns_empty_status(self):
+    def test_empty_workbook_returns_empty_status(self, book):
         workbook = _Workbook([])
 
         table = load_excel_table(
-            "empty.xlsx",
+            book,
             sheet_name=None,
             max_rows=10,
             max_cols=10,
@@ -150,3 +161,98 @@ class TestLoadExcelTable:
                 max_cols=10,
                 workbook_loader=lambda *args, **kwargs: None,
             )
+
+    def test_missing_file_raises_preview_error(self, tmp_path):
+        with pytest.raises(ExcelPreviewError):
+            load_excel_table(
+                str(tmp_path / "missing.xlsx"),
+                sheet_name=None,
+                max_rows=10,
+                max_cols=10,
+                workbook_loader=lambda *args, **kwargs: _Workbook([]),
+            )
+
+
+def _corrupt_workbook(tmp_path):
+    """A valid zip with a broken worksheet part.
+
+    openpyxl fails while loading it and leaves its ZipFile open; before the
+    fix the file stayed locked (WinError 32) until a full garbage collection.
+    """
+    openpyxl = pytest.importorskip("openpyxl")
+    good = tmp_path / "good.xlsx"
+    workbook = openpyxl.Workbook()
+    workbook.active["A1"] = "x"
+    workbook.save(good)
+    corrupt = tmp_path / "corrupt.xlsx"
+    with zipfile.ZipFile(good) as source, zipfile.ZipFile(corrupt, "w") as target:
+        for info in source.infolist():
+            data = b"<broken" if info.filename == "xl/worksheets/sheet1.xml" else source.read(info.filename)
+            target.writestr(info, data)
+    return corrupt
+
+
+class TestFailedLoadReleasesTheFile:
+    """openpyxl leaves its ZipFile open when loading fails; the loader's own
+    handle must close anyway, or the file stays locked on Windows (B-6)."""
+
+    def test_handle_closed_after_a_failed_load(self, tmp_path):
+        handles = []
+
+        def failing_loader(handle, **kwargs):
+            handles.append(handle)
+            # Keep the handle reachable the way openpyxl's traceback cycle does.
+            failing_loader.leaked = handle  # type: ignore[attr-defined]
+            raise ValueError("broken workbook")
+
+        path = tmp_path / "book.xlsx"
+        path.write_bytes(b"PK\x03\x04")
+        with pytest.raises(ExcelPreviewError, match="broken workbook"):
+            load_excel_table(str(path), sheet_name=None, max_rows=10, max_cols=10, workbook_loader=failing_loader)
+
+        assert len(handles) == 1
+        assert handles[0].closed
+
+    def test_handle_closed_when_reading_the_sheet_fails(self, book):
+        handles = []
+
+        class _BrokenSheet(_Sheet):
+            def iter_rows(self, *, values_only, max_row=None):
+                raise ValueError("bad sheet xml")
+
+        def loader(handle, **kwargs):
+            handles.append(handle)
+            sheet = _BrokenSheet("Data", [])
+            return _Workbook([sheet], active=sheet)
+
+        with pytest.raises(ExcelPreviewError, match="bad sheet xml"):
+            load_excel_table(book, sheet_name=None, max_rows=10, max_cols=10, workbook_loader=loader)
+
+        assert handles[0].closed
+
+    def test_corrupt_workbook_can_be_renamed_right_after_the_error(self, tmp_path):
+        corrupt = _corrupt_workbook(tmp_path)
+
+        gc.disable()  # the lock used to last until a full garbage collection
+        try:
+            with pytest.raises(ExcelPreviewError):
+                load_excel_table(str(corrupt), sheet_name=None, max_rows=200, max_cols=50)
+            moved = tmp_path / "moved.xlsx"
+            os.rename(corrupt, moved)  # WinError 32 while a handle is open
+        finally:
+            gc.enable()
+        assert moved.exists()
+
+    def test_real_workbook_still_loads_from_the_handle(self, tmp_path):
+        openpyxl = pytest.importorskip("openpyxl")
+        path = tmp_path / "ok.xlsx"
+        workbook = openpyxl.Workbook()
+        workbook.active.append(["name", "qty"])
+        workbook.active.append(["apple", 3])
+        workbook.save(path)
+
+        table = load_excel_table(str(path), sheet_name=None, max_rows=10, max_cols=10)
+
+        assert table.headers == ["name", "qty"]
+        assert table.rows == [["apple", "3"]]
+        os.rename(path, tmp_path / "renamed.xlsx")

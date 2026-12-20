@@ -354,9 +354,10 @@ default.
 - **Previews are capped** to keep the dialog responsive: images up to 32 MiB
   and 8192 x 8192 px (shown from a texture of at most 2048 px), PDF up to
   50 MiB, Office files up to 32 MiB compressed (128 MiB unpacked), fonts up to
-  16 MiB, HTML input up to 2 MiB. Text is read in 256 KiB pages. Tables (CSV,
-  Excel, SQLite) show the first 200 rows and 50 columns; archives list their
-  200 largest members.
+  16 MiB, HTML input up to 2 MiB. PowerPoint previews show at most 64
+  distinct pictures and 16 million pixels per presentation. Text is read in
+  256 KiB pages. Tables (CSV, Excel, SQLite) show the first 200 rows and 50
+  columns; archives list their 200 largest members.
 - **Subfolder search** indexes up to 8 levels and 50,000 entries and shows at
   most 500 results.
 - **Files opened inside an archive** are extracted to a session temp folder,

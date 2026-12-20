@@ -57,36 +57,44 @@ def load_excel_table(
     if ooxml_exceeds_preview_limit(path):
         raise ExcelPreviewError("File too large for preview")
 
+    # Open the file here and hand openpyxl the handle: openpyxl does not close
+    # its ZipFile when loading fails, and the traceback keeps it alive until a
+    # full garbage collection, so a broken workbook stayed locked on Windows.
+    # The ``with`` closes the handle on every path.
     try:
-        workbook = workbook_loader(path, read_only=True, data_only=True)
-    except Exception as exc:
+        with open(path, "rb") as handle:
+            try:
+                workbook = workbook_loader(handle, read_only=True, data_only=True)
+            except Exception as exc:
+                raise ExcelPreviewError(str(exc)) from exc
+
+            try:
+                sheetnames = list(workbook.sheetnames)
+                worksheet = None
+                if sheet_name and sheet_name in sheetnames:
+                    worksheet = workbook[sheet_name]
+                elif sheetnames:
+                    worksheet = workbook.active if workbook.active is not None else workbook[sheetnames[0]]
+
+                if worksheet is None:
+                    return SpreadsheetTable([], [], "No sheets found", sheetnames, "")
+
+                selected_sheet = worksheet.title
+                # Header + displayed rows + one sentinel to detect truncation. Do not
+                # walk the rest of the sheet (wide/tall workbooks stall the preview).
+                scan_limit = max_rows + 2
+                fetched: list[list[str]] = []
+                widest_row = 0
+
+                for row in worksheet.iter_rows(max_row=scan_limit, values_only=True):
+                    widest_row = max(widest_row, len(row))
+                    fetched.append([str(cell) if cell is not None else "" for cell in row[:max_cols]])
+            except Exception as exc:
+                raise ExcelPreviewError(str(exc)) from exc
+            finally:
+                workbook.close()
+    except OSError as exc:
         raise ExcelPreviewError(str(exc)) from exc
-
-    try:
-        sheetnames = list(workbook.sheetnames)
-        worksheet = None
-        if sheet_name and sheet_name in sheetnames:
-            worksheet = workbook[sheet_name]
-        elif sheetnames:
-            worksheet = workbook.active if workbook.active is not None else workbook[sheetnames[0]]
-
-        if worksheet is None:
-            return SpreadsheetTable([], [], "No sheets found", sheetnames, "")
-
-        selected_sheet = worksheet.title
-        # Header + displayed rows + one sentinel to detect truncation. Do not
-        # walk the rest of the sheet (wide/tall workbooks stall the preview).
-        scan_limit = max_rows + 2
-        fetched: list[list[str]] = []
-        widest_row = 0
-
-        for row in worksheet.iter_rows(max_row=scan_limit, values_only=True):
-            widest_row = max(widest_row, len(row))
-            fetched.append([str(cell) if cell is not None else "" for cell in row[:max_cols]])
-    except Exception as exc:
-        raise ExcelPreviewError(str(exc)) from exc
-    finally:
-        workbook.close()
 
     if not fetched:
         return SpreadsheetTable(

@@ -39,7 +39,7 @@ word = ["python-docx>=0.8.11", "mammoth>=1.6", "html2image>=2.0.4", "numpy>=1.24
 pptx = ["python-pptx>=0.6.23", "Pillow>=9.3"]
 html = ["html2image>=2.0.4", "numpy>=1.24", "Pillow>=9.3"]
 markdown = ["markdown>=3.4", "html2image>=2.0.4", "numpy>=1.24", "Pillow>=9.3"]
-excel = ["openpyxl>=3.0"]
+excel = ["openpyxl>=3.0.6"]
 archive = ["py7zr>=1.0"]
 all = [
     "Pillow>=9.3",
@@ -50,7 +50,7 @@ all = [
     "html2image>=2.0.4",
     "python-pptx>=0.6.23",
     "markdown>=3.4",
-    "openpyxl>=3.0",
+    "openpyxl>=3.0.6",
     "py7zr>=1.0",
 ]
 dev = [
