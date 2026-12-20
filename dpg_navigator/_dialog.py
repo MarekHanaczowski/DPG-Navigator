@@ -34,6 +34,7 @@ from ._filesystem import (
     resolve_selection,
 )
 from ._frame_callback import arm_frame_callback, reset_frame_callbacks
+from ._html import HTMLRenderer
 from ._icons import IconRegistry
 from ._job_manager import JobManager
 from ._keyboard import KeyboardMixin
@@ -151,6 +152,9 @@ class FileDialog(KeyboardMixin):
     _ui_lock: threading.Lock = threading.Lock()
     _sidebar_poll_targets: list[FileDialog] = []
     _sidebar_poll_armed: bool = False
+    """Outcome of the last arming attempt. Never trusted to skip arming."""
+    _pump_handler: int | None = None
+    """Item handler registry bound to the window: the frame-pump heartbeat."""
 
     # The three accepted forms, with the implementation's parameter names
     # (so ``**kwargs`` can never hold ``config`` or ``callback``):
@@ -289,6 +293,7 @@ class FileDialog(KeyboardMixin):
             # Build UI (does NOT navigate — that happens in show())
             self.ui = DialogUIBuilder(self, self.state, self.logic, self._config)
             self.ui._build_ui()
+            self._bind_pump_heartbeat()
         except Exception:
             self._rollback_partial_init()
             raise
@@ -443,7 +448,13 @@ class FileDialog(KeyboardMixin):
         return self._payload_type
 
     def show(self) -> None:
-        """Show the window, navigate to the default directory, apply pending drives."""
+        """Show the window, navigate to the default directory, apply pending drives.
+
+        Raises:
+            RuntimeError: The dialog has been destroyed.
+        """
+        if self._destroyed:
+            raise RuntimeError("FileDialog has been destroyed")
         self.logic.navigate_to(self.state.current_dir)
         # Also when that navigation failed (the folder is gone): a name left
         # in the field from the last time must not be returned.
@@ -456,7 +467,9 @@ class FileDialog(KeyboardMixin):
         FileDialog._ensure_ui_pump()
 
     def hide(self) -> None:
-        """Hide the file dialog window."""
+        """Hide the file dialog window. Does nothing after :meth:`destroy`."""
+        if self._destroyed:
+            return
         dpg.hide_item(self._config.tag)
 
     def _schedule_ui_poll(self) -> None:
@@ -611,18 +624,47 @@ class FileDialog(KeyboardMixin):
 
     @classmethod
     def _ensure_ui_pump(cls) -> None:
-        """Arm the frame callback from the DearPyGui thread only."""
-        if cls._sidebar_poll_armed:
-            return
+        """Keep the frame poll armed. DearPyGui threads only.
+
+        Always asks ``arm_frame_callback`` and never trusts
+        ``_sidebar_poll_armed``: a registration can be lost without the poll
+        ever running. DearPyGui keeps one callback per frame number, so the
+        host application's own ``set_frame_callback`` for the armed frame
+        replaces ours. The helper returns at once while its registration is
+        still ahead and registers again once that frame has passed, so every
+        call here, including the window's heartbeat, can restart a lost pump.
+        """
         if cls._instance_count <= 0 and not cls._sidebar_poll_targets:
             return
-        cls._sidebar_poll_armed = True
         try:
-            # False when no upcoming frame could be secured: stay unarmed so
-            # the next caller tries again instead of waiting on a dead poll.
+            # False when no upcoming frame could be secured; the next call
+            # (at the latest the next heartbeat) tries again.
             cls._sidebar_poll_armed = arm_frame_callback(dpg, cls._poll_sidebar_drives)
         except Exception:
             cls._sidebar_poll_armed = False
+            _log.debug("Arming the FileDialog UI poll failed", exc_info=True)
+
+    def _bind_pump_heartbeat(self) -> None:
+        """Restart the frame polls on every frame the window is drawn.
+
+        The UI poll and the HTML preview poll re-arm themselves only from
+        their own frame callback, so a frame the host application takes would
+        stop them for good. An ``item_visible_handler`` needs no frame number:
+        DearPyGui calls it on each frame the window is visible, and it re-arms
+        whatever poll was lost. A hidden window needs no pump; ``show()`` arms
+        it again.
+        """
+        with dpg.item_handler_registry() as self._pump_handler:
+            dpg.add_item_visible_handler(callback=self._on_pump_heartbeat)
+        dpg.bind_item_handler_registry(self._config.tag, self._pump_handler)
+
+    def _on_pump_heartbeat(self, sender: Any = None, app_data: Any = None, user_data: Any = None) -> None:
+        """Re-arm the frame polls (``item_visible_handler``, DPG callback thread)."""
+        del sender, app_data, user_data
+        if self._destroyed:
+            return
+        FileDialog._ensure_ui_pump()
+        HTMLRenderer.ensure_poll()
 
     @classmethod
     def _schedule_sidebar_poll(cls) -> None:
@@ -672,6 +714,13 @@ class FileDialog(KeyboardMixin):
                 dpg.delete_item(tag)
         except Exception:
             _log.debug("Partial init window cleanup failed", exc_info=True)
+        pump_handler = self._pump_handler
+        self._pump_handler = None
+        try:
+            if pump_handler is not None and dpg.does_item_exist(pump_handler):
+                dpg.delete_item(pump_handler)
+        except Exception:
+            _log.debug("Partial init heartbeat cleanup failed", exc_info=True)
         preview = getattr(self, "_preview", None)
         if preview is not None:
             try:
@@ -728,6 +777,9 @@ class FileDialog(KeyboardMixin):
                     dpg.delete_item(self._key_handler)
                 if hasattr(self, "_config") and dpg.does_item_exist(self._config.tag):
                     dpg.delete_item(self._config.tag)
+                if self._pump_handler is not None and dpg.does_item_exist(self._pump_handler):
+                    dpg.delete_item(self._pump_handler)
+                self._pump_handler = None
         except Exception:
             _log.debug("DPG teardown during destroy failed", exc_info=True)
         finally:
@@ -736,8 +788,6 @@ class FileDialog(KeyboardMixin):
                 JobManager.shutdown(wait=True, timeout=2.0)
                 DirectoryLister.cleanup_temp_files()
                 try:
-                    from ._html import HTMLRenderer
-
                     HTMLRenderer.shutdown_shared()
                 except Exception:
                     _log.debug("HTMLRenderer shutdown failed", exc_info=True)

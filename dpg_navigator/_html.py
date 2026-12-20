@@ -1073,6 +1073,7 @@ class HTMLRenderer:
     _chrome_procs: list[tuple[Any, Any, float | None]] = []
     _poll_targets: list[HTMLRenderer] = []
     _poll_armed: bool = False
+    """Outcome of the last arming attempt. Never trusted to skip arming."""
 
     def __init__(self, config_tag: str) -> None:
         self._config_tag = config_tag
@@ -1215,7 +1216,20 @@ class HTMLRenderer:
         cls = type(self)
         if self not in cls._poll_targets:
             cls._poll_targets.append(self)
-        if cls._poll_armed:
+        cls.ensure_poll()
+
+    @classmethod
+    def ensure_poll(cls) -> None:
+        """Keep the frame poll armed while a renderer waits. DPG threads only.
+
+        Always asks ``arm_frame_callback`` and never trusts ``_poll_armed``:
+        the host application's own ``set_frame_callback`` for the armed frame
+        replaces ours (DearPyGui keeps one callback per frame), and then this
+        poll would never run to re-arm itself. The helper returns at once
+        while its registration is ahead and registers again once that frame
+        has passed. ``FileDialog``'s window heartbeat calls this every frame.
+        """
+        if not cls._poll_targets:
             return
         cls._poll_armed = arm_frame_callback(dpg, cls._poll_frame)
 
@@ -1244,8 +1258,7 @@ class HTMLRenderer:
             if renderer._poll_needed():
                 remaining.append(renderer)
         cls._poll_targets = remaining
-        if remaining:
-            cls._poll_armed = arm_frame_callback(dpg, cls._poll_frame)
+        cls.ensure_poll()
 
     def _poll_needed(self) -> bool:
         with self._pending_lock:
