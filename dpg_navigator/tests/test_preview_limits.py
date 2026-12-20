@@ -29,6 +29,7 @@ from dpg_navigator._preview_limits import (
     probe_image_size,
     read_image_header,
     read_image_header_bytes,
+    shrunk_size_bound,
 )
 
 
@@ -158,6 +159,41 @@ class TestImageLimits:
     def test_decode_rejects_header_bomb(self):
         with pytest.raises(PreviewLimitError):
             decode_preview_rgba_bytes(_png(30000, 30000))
+
+    def test_decode_pixel_budget_checks_the_shrunk_size_before_decoding(self):
+        image = pytest.importorskip("PIL.Image")
+        buf = io.BytesIO()
+        image.new("RGB", (400, 100), (0, 0, 255)).save(buf, "PNG")
+        blob = buf.getvalue()
+
+        # Shown 100 px wide the picture is 100 x 25 = 2,500 px.
+        assert decode_preview_rgba_bytes(blob, max_width=100, max_pixels=2_500)[:2] == (100, 25)
+        with (
+            patch("dpg_navigator._preview_limits._shrunk_rgba_float") as convert,
+            pytest.raises(PreviewLimitError, match="budget"),
+        ):
+            decode_preview_rgba_bytes(blob, max_width=100, max_pixels=2_499)
+        convert.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("size", "box"),
+        [
+            ((1000, 8000), (600, 8192)),
+            ((333, 777), (100, 100)),
+            ((7, 3000), (50, 2048)),
+            ((4001, 3), (97, 8192)),
+            ((640, 480), (1000, 1000)),
+            ((1366, 769), (461, 8192)),
+        ],
+    )
+    def test_shrunk_size_bound_covers_pillow_thumbnail(self, size, box):
+        image = pytest.importorskip("PIL.Image")
+        picture = image.new("RGB", size)
+        picture.thumbnail(box)
+        bound = shrunk_size_bound(*size, *box)
+        assert picture.size[0] <= bound[0] <= box[0]
+        assert picture.size[1] <= bound[1] <= box[1]
+        assert bound[0] * bound[1] - picture.size[0] * picture.size[1] <= max(bound)
 
 
 class TestOoxmlLimits:

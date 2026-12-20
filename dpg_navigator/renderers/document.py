@@ -21,15 +21,24 @@ from .._optional import require_optional
 from .._pdf import PDFRenderer
 from .._preview_limits import (
     PREVIEW_TEXT_CHUNK_BYTES,
-    decode_preview_rgba_bytes,
     ooxml_exceeds_preview_limit,
 )
-from .._preview_presentation import PresentationDocument, PresentationPreviewError, load_presentation
+from .._preview_presentation import (
+    NO_PRESENTATION_IMAGES,
+    PresentationDocument,
+    PresentationImages,
+    PresentationPreviewError,
+    decode_presentation_images,
+    load_presentation,
+)
 from .._preview_word import WordDocument, WordPreviewError, WordTable, load_word_document
 from .._types import FileEntry
 from ._base import BackgroundRenderer, PreviewContext, PreviewFinish, PreviewJob, error_finish, run_preview_job
 
 _log = logging.getLogger(__name__)
+
+_PPTX_IMAGE_OMITTED = "[image omitted: preview limit]"
+"""Shown in place of a PowerPoint picture the preview limits left out."""
 
 # CSS for mammoth-generated HTML (dark theme matching DPG dialog)
 _MAMMOTH_CSS = """
@@ -454,7 +463,7 @@ class DocumentRenderer(BackgroundRenderer):
         if self._ctx is None or self._ctx.panel_id is None:
             return
         if self._pdf is None:
-            self._pdf = PDFRenderer(self._ctx.config_tag)
+            self._pdf = PDFRenderer(self._ctx.config_tag, texture_registry=self._ctx.texture_registry())
 
         # Clear existing content and reset stale widget references
         self._ctx.image_cache = None
@@ -640,19 +649,9 @@ class DocumentRenderer(BackgroundRenderer):
         except PresentationPreviewError as e:
             return error_finish(ctx, "Preview failed", str(e) or "Cannot read presentation")
 
-        images: dict[tuple[int, int], tuple[int, int, Any]] = {}
+        images = NO_PRESENTATION_IMAGES
         if _PILImage is not None:
-            for slide_idx, slide in enumerate(presentation.slides):
-                for shape_idx, shape in enumerate(slide.shapes):
-                    if shape.image_blob is None:
-                        continue
-                    try:
-                        images[(slide_idx, shape_idx)] = decode_preview_rgba_bytes(
-                            shape.image_blob,
-                            max_width=max_img_w,
-                        )
-                    except Exception:
-                        _log.debug("Failed to decode PPTX inline image", exc_info=True)
+            images = decode_presentation_images(presentation, max_width=max_img_w)
         return lambda: self._show_pptx(entry, ctx, presentation, images, max_img_w)
 
     def _show_pptx(
@@ -660,16 +659,26 @@ class DocumentRenderer(BackgroundRenderer):
         entry: FileEntry,
         ctx: PreviewContext,
         presentation: PresentationDocument,
-        images: dict[tuple[int, int], tuple[int, int, Any]],
+        images: PresentationImages,
         max_img_w: int,
     ) -> None:
-        """Display text and pre-decoded images from a .pptx."""
+        """Display text and pre-decoded images from a .pptx.
+
+        One texture per distinct picture, made when it is first shown;
+        pictures the preview limits left out show a grey placeholder line.
+        """
         if not self._bind(entry, ctx) or self._ctx is None:
             return
 
         self._ctx.image_cache = None
 
         dpg.delete_item(self._ctx.panel_id, children_only=True)
+        # Re-showing the same file skips the panel's clear(): drop the old
+        # textures here, now that the images showing them are gone.
+        for texture in self._ctx.pptx_textures:
+            if dpg.does_item_exist(texture):
+                dpg.delete_item(texture)
+        self._ctx.pptx_textures.clear()
         tex_tag = f"_preview_tex_{self._ctx.config_tag}"
         if dpg.does_item_exist(tex_tag):
             dpg.delete_item(tex_tag)
@@ -690,7 +699,8 @@ class DocumentRenderer(BackgroundRenderer):
         table_header_color = [180, 220, 180]
         table_cell_color = [170, 190, 170]
         notes_color = [140, 140, 140]
-        pptx_tex_idx = 0
+        omitted_color = [128, 128, 128]
+        textures: dict[int, int | str] = {}
 
         with dpg.child_window(parent=self._ctx.panel_id, height=-1, width=-1):
             for slide_idx, slide in enumerate(presentation.slides):
@@ -715,32 +725,13 @@ class DocumentRenderer(BackgroundRenderer):
 
                     # Image
                     if shape.image_blob is not None:
-                        decoded = images.get((slide_idx, shape_idx))
-                        if decoded is not None:
+                        key = (slide_idx, shape_idx)
+                        picture = images.shape_pictures.get(key)
+                        if key in images.omitted:
+                            dpg.add_text(_PPTX_IMAGE_OMITTED, color=omitted_color)
+                        elif picture is not None:
                             try:
-                                img_w, img_h, raw = decoded
-                                scale = min(max_img_w / img_w, 1.0) if img_w else 1.0
-                                disp_w = max(1, int(img_w * scale))
-                                disp_h = max(1, int(img_h * scale))
-                                pptx_tex_tag = f"_pptx_tex_{self._ctx.config_tag}_{pptx_tex_idx}"
-                                pptx_tex_idx += 1
-                                self._ctx.pptx_texture_tags.append(pptx_tex_tag)
-                                if dpg.does_item_exist(pptx_tex_tag):
-                                    dpg.delete_item(pptx_tex_tag)
-                                with dpg.texture_registry():
-                                    dpg.add_static_texture(
-                                        width=img_w,
-                                        height=img_h,
-                                        default_value=raw,
-                                        tag=pptx_tex_tag,
-                                    )
-                                dpg.add_spacer(height=4)
-                                dpg.add_image(
-                                    pptx_tex_tag,
-                                    width=disp_w,
-                                    height=disp_h,
-                                )
-                                dpg.add_spacer(height=4)
+                                self._add_pptx_picture(images, picture, textures, max_img_w)
                             except Exception:
                                 _log.debug("Failed to render PPTX inline image", exc_info=True)
                         # Also show text if shape has both image and text
@@ -800,3 +791,34 @@ class DocumentRenderer(BackgroundRenderer):
                         wrap=0,
                         color=notes_color,
                     )
+
+    def _add_pptx_picture(
+        self,
+        images: PresentationImages,
+        picture: int,
+        textures: dict[int, int | str],
+        max_img_w: int,
+    ) -> None:
+        """Show picture number *picture*, making its texture on first use."""
+        if self._ctx is None:
+            return
+        img_w, img_h, raw = images.pictures[picture]
+        texture = textures.get(picture)
+        if texture is None:
+            # Integer id, kept on the context so the panel deletes it on clear.
+            texture = dpg.add_static_texture(
+                width=img_w,
+                height=img_h,
+                default_value=raw,
+                parent=self._ctx.texture_registry(),
+            )
+            textures[picture] = texture
+            self._ctx.pptx_textures.append(texture)
+        scale = min(max_img_w / img_w, 1.0) if img_w else 1.0
+        dpg.add_spacer(height=4)
+        dpg.add_image(
+            texture,
+            width=max(1, int(img_w * scale)),
+            height=max(1, int(img_h * scale)),
+        )
+        dpg.add_spacer(height=4)

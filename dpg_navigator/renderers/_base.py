@@ -34,6 +34,11 @@ def _run_now(label: str, job: PreviewJob) -> None:
     run_preview_job(job)
 
 
+def _container_stack_parent() -> int:
+    """``PreviewContext`` registry default: DearPyGui's parent 0 (the container stack)."""
+    return 0
+
+
 def error_finish(ctx: PreviewContext, message: str, detail: str) -> PreviewFinish:
     """A finish step that shows an error in the panel.
 
@@ -74,7 +79,18 @@ class PreviewContext:
         # State shared across renderers, e.g. text pagination or images
         self.image_cache: tuple[int, int, int | str] | None = None
         self.temp_font: int | str | None = None
-        self.pptx_texture_tags: list[str] = []
+        # Integer ids of the textures the shown PowerPoint preview created;
+        # deleted when the panel clears or the next presentation is shown.
+        self.pptx_textures: list[int | str] = []
+
+        # Parents for preview textures and fonts (DearPyGui thread only).
+        # PreviewPanel injects one texture and one font registry per panel and
+        # deletes them, with whatever is left in them, in ``destroy()``. A
+        # ``with dpg.texture_registry():`` block would instead add a root item
+        # on every use that nothing ever deletes. The default, 0, leaves the
+        # parent to DearPyGui's container stack.
+        self.texture_registry: Callable[[], int | str] = _container_stack_parent
+        self.font_registry: Callable[[], int | str] = _container_stack_parent
 
     def clear(self) -> None:
         """Clear the preview panel using the injected callback."""

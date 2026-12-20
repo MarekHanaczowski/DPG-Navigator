@@ -69,8 +69,12 @@ class PDFRenderer:
 
     _CACHE_SIZE: int = 10
 
-    def __init__(self, config_tag: str) -> None:
+    def __init__(self, config_tag: str, *, texture_registry: int | str | None = None) -> None:
         self._config_tag = config_tag
+        # Parent of the raw texture. Without one the renderer makes its own
+        # registry and deletes it in close().
+        self._texture_registry = texture_registry
+        self._own_registry: int | str | None = None
         self._doc: Any = None
         self._total_pages: int = 0
         self._current_page: int = 0
@@ -168,6 +172,10 @@ class PDFRenderer:
         self._tex_id = None
         self._tex_buffer = None
         self._buf_ptr = None
+        own_registry = self._own_registry
+        self._own_registry = None
+        if own_registry is not None and dpg.does_item_exist(own_registry):
+            dpg.delete_item(own_registry)
 
         with self._doc_lock:
             if self._doc is not None:
@@ -181,6 +189,14 @@ class PDFRenderer:
         self._current_path = ""
 
     # ── Texture management ────────────────────────────────────
+
+    def _texture_parent(self) -> int | str:
+        """The registry the raw texture goes in (DearPyGui thread)."""
+        if self._texture_registry is not None:
+            return self._texture_registry
+        if self._own_registry is None or not dpg.does_item_exist(self._own_registry):
+            self._own_registry = dpg.add_texture_registry()
+        return self._own_registry
 
     def _recreate_texture(self, w: int, h: int) -> None:
         """Create or recreate the raw_texture and mvBuffer at the given size.
@@ -208,13 +224,13 @@ class PDFRenderer:
         self._buf_ptr = ctypes.addressof(ctypes.c_float.from_buffer(self._tex_buffer))
         ctypes.memmove(self._buf_ptr, white.ctypes.data, white.nbytes)
 
-        with dpg.texture_registry():
-            self._tex_id = dpg.add_raw_texture(
-                self._tex_w,
-                self._tex_h,
-                self._tex_buffer,
-                format=dpg.mvFormat_Float_rgba,
-            )
+        self._tex_id = dpg.add_raw_texture(
+            self._tex_w,
+            self._tex_h,
+            self._tex_buffer,
+            format=dpg.mvFormat_Float_rgba,
+            parent=self._texture_parent(),
+        )
         self._tex_exists = True
         with self._cache_lock:
             self._prefetch_generation += 1

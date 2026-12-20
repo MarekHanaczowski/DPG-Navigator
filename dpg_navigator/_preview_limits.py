@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import io
+import math
 import os
 import struct
 import zipfile
@@ -39,6 +40,22 @@ FONT_PREVIEW_MAX_BYTES: int = 16 * 1024 * 1024
 HTML_DATA_IMAGE_MAX_BYTES: int = 512 * 1024
 ARCHIVE_PREVIEW_MEMBER_MAX_BYTES: int = PREVIEW_TEXT_CHUNK_BYTES
 ARCHIVE_EXTRACT_MAX_BYTES: int = 512 * 1024 * 1024
+PPTX_PREVIEW_MAX_IMAGES: int = 64
+"""Most distinct pictures one PowerPoint preview decodes.
+
+A picture used on several slides counts once: it is decoded once and shown
+through one texture. Pictures past the limit show a grey placeholder line.
+"""
+PPTX_PREVIEW_MAX_IMAGE_PIXELS: int = 16 * 1024 * 1024
+"""Total decoded pixels (16 MP) for the pictures of one PowerPoint preview.
+
+Pictures are decoded at the width they are shown (the pane width) and
+uploaded as float RGBA textures, 16 bytes per pixel, so 16 MP is at most
+256 MiB of pixel data, four times the single-image texture cap
+(``IMAGE_PREVIEW_TEXTURE_MAX_DIMENSION``). That is about fifty full-width 4:3
+pictures in a 700 px pane. The size of a picture is checked before it is
+decoded; one that does not fit the rest of the budget shows a placeholder.
+"""
 
 _SAFE_DATA_IMAGE_PREFIXES = (
     "data:image/gif;base64,",
@@ -194,11 +211,18 @@ def load_preview_raster(path: str, *, max_dim: int = IMAGE_PREVIEW_TEXTURE_MAX_D
     return PreviewRaster(src_w, src_h, tex_w, tex_h, data)
 
 
-def decode_preview_rgba_bytes(blob: bytes, *, max_width: int | None = None) -> tuple[int, int, Any]:
+def decode_preview_rgba_bytes(
+    blob: bytes,
+    *,
+    max_width: int | None = None,
+    max_pixels: int | None = None,
+) -> tuple[int, int, Any]:
     """Decode an embedded image blob with the same pixel gate as file images.
 
     *max_width* additionally shrinks a wider image (aspect ratio kept), so a
     caller that shows it at a known width does not upload a full-size texture.
+    *max_pixels* caps the decoded (shrunk) size: a larger picture raises
+    :class:`PreviewLimitError` before any pixel is decoded.
     """
     header = read_image_header_bytes(blob)
     if header is not None:
@@ -206,12 +230,29 @@ def decode_preview_rgba_bytes(blob: bytes, *, max_width: int | None = None) -> t
     if _PILImage is None:
         raise PreviewLimitError("Pillow is required to preview this image")
     with _PILImage.open(io.BytesIO(blob)) as image:
+        src_w, src_h = int(image.size[0]), int(image.size[1])
         if header is None:
-            assert_image_within_limits(int(image.size[0]), int(image.size[1]))
+            assert_image_within_limits(src_w, src_h)
         box_w = (
             IMAGE_PREVIEW_MAX_DIMENSION if max_width is None else max(1, min(max_width, IMAGE_PREVIEW_MAX_DIMENSION))
         )
+        if max_pixels is not None:
+            out_w, out_h = shrunk_size_bound(src_w, src_h, box_w, IMAGE_PREVIEW_MAX_DIMENSION)
+            if out_w * out_h > max_pixels:
+                raise PreviewLimitError("Image exceeds the preview pixel budget")
         return _shrunk_rgba_float(image, box_w, IMAGE_PREVIEW_MAX_DIMENSION)
+
+
+def shrunk_size_bound(width: int, height: int, box_w: int, box_h: int) -> tuple[int, int]:
+    """Upper bound of the size ``Image.thumbnail((box_w, box_h))`` gives *width* x *height*.
+
+    Pillow keeps the aspect ratio and rounds the short side either way, so
+    the bound rounds up; a picture that already fits keeps its size.
+    """
+    if width <= box_w and height <= box_h:
+        return max(1, width), max(1, height)
+    scale = min(box_w / width, box_h / height)
+    return max(1, min(box_w, math.ceil(width * scale))), max(1, min(box_h, math.ceil(height * scale)))
 
 
 def check_ooxml_package(path: str) -> None:

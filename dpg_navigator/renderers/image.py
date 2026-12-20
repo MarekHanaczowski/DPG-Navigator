@@ -145,6 +145,7 @@ class ImageRenderer(BackgroundRenderer):
 
     def __init__(self) -> None:
         self._ctx: PreviewContext | None = None
+        self._texture: int | str | None = None
         self._img_w = 0
         self._img_h = 0
         self._canvas_id: int | str | None = None
@@ -328,8 +329,14 @@ class ImageRenderer(BackgroundRenderer):
         if dpg.does_item_exist(tex_tag):
             dpg.delete_item(tex_tag)
 
-        with dpg.texture_registry():
-            dpg.add_static_texture(width=tex_w, height=tex_h, default_value=data, tag=tex_tag)
+        dpg.add_static_texture(
+            width=tex_w,
+            height=tex_h,
+            default_value=data,
+            tag=tex_tag,
+            parent=ctx.texture_registry(),
+        )
+        self._texture = tex_tag
 
         self._ctx = ctx
         self._img_w = img_w
@@ -415,7 +422,17 @@ class ImageRenderer(BackgroundRenderer):
         self._apply_transform()
 
     def clear(self) -> None:
-        """Drop widget ids and view state; the panel deletes the drawlist."""
+        """Delete the preview texture and drop widget ids and view state.
+
+        ``PreviewPanel.clear()`` deletes the drawlist (the panel's children)
+        before it calls this, so no widget still draws the texture.
+        """
+        texture = self._texture
+        self._texture = None
+        if texture is not None and dpg.does_item_exist(texture):
+            dpg.delete_item(texture)
+        if self._ctx is not None and self._ctx.image_cache is not None and self._ctx.image_cache[2] == texture:
+            self._ctx.image_cache = None
         self._ctx = None
         self._img_w = 0
         self._img_h = 0

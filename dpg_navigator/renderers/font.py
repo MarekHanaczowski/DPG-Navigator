@@ -152,9 +152,17 @@ class FontRenderer(BaseRenderer):
             return
 
         try:
-            with dpg.font_registry():
+            # Load into the panel's font registry: a ``with dpg.font_registry()``
+            # block would add a root registry per preview that nothing deletes.
+            registry = ctx.font_registry()
+            if registry:
+                dpg.push_container_stack(registry)
+            try:
                 for size in _FONT_SIZES:
                     self._font_ids.append(load_font_with_unicode(entry.full_path, size))
+            finally:
+                if registry:
+                    dpg.pop_container_stack()
         except Exception as exc:
             ctx.show_error("Font preview failed", str(exc))
             self.clear()

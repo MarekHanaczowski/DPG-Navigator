@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- PowerPoint preview decodes each distinct picture once and stays within a
+  per-presentation budget of 64 pictures and 16 million pixels. Before, a
+  deck that reused one large picture on many slides decoded it for every
+  slide, with no overall limit. Pictures beyond the budget show an
+  "[image omitted: preview limit]" line, and a picture used on many slides
+  gets a single texture.
+- Image, font, PDF and PowerPoint previews no longer leak DearPyGui textures
+  and registries. Each preview panel keeps one texture and one font registry,
+  deleted in `FileDialog.destroy()`; the image texture is freed when the
+  preview is cleared; the shared icons live in one registry freed with the
+  last dialog.
+- SQLite preview no longer creates `-wal`/`-shm` files next to a database
+  without a live WAL (`immutable=1`), keeps generated columns aligned with
+  their headers, truncates large text and BLOB cells inside SQLite instead of
+  loading them whole, and opens UNC paths and names containing `#`, `%` or
+  spaces.
+- A failed `.xlsx` preview no longer keeps the file open (locked on Windows).
+
 ## [1.0.0rc1] - 2026-11-23
 
 First release candidate for 1.0.0. The public API is frozen and defined in the

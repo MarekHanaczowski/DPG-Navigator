@@ -240,6 +240,7 @@ class IconRegistry:
 
     _shared_tags: dict[str, str] = {}
     _shared_users: int = 0
+    _shared_registry: int | str | None = None
 
     def __init__(self, tag_prefix: str, images_dir: str) -> None:
         self._tags: dict[str, str] = {}
@@ -254,16 +255,22 @@ class IconRegistry:
             self._tags = IconRegistry._shared_tags
             IconRegistry._shared_users += 1
             return
-        with dpg.texture_registry():
-            for name in ICON_NAMES:
-                path = os.path.join(self._images_dir, f"{name}.png")
-                try:
-                    w, h, _, data = dpg.load_image(path)
-                    tag = f"dpg_nav_shared_ico_{name}"
-                    dpg.add_static_texture(width=w, height=h, default_value=data, tag=tag)
-                    self._tags[name] = tag
-                except Exception:
-                    _log.warning("Failed to load icon '%s' from %s", name, path)
+        # One registry for the shared icons; destroy() deletes it with the
+        # last user (a registry is a root item, so no window deletion frees it).
+        registry = dpg.add_texture_registry()
+        for name in ICON_NAMES:
+            path = os.path.join(self._images_dir, f"{name}.png")
+            try:
+                w, h, _, data = dpg.load_image(path)
+                tag = f"dpg_nav_shared_ico_{name}"
+                dpg.add_static_texture(width=w, height=h, default_value=data, tag=tag, parent=registry)
+                self._tags[name] = tag
+            except Exception:
+                _log.warning("Failed to load icon '%s' from %s", name, path)
+        if self._tags:
+            IconRegistry._shared_registry = registry
+        elif dpg.does_item_exist(registry):
+            dpg.delete_item(registry)
         IconRegistry._shared_tags = self._tags
         IconRegistry._shared_users = 1
 
@@ -308,3 +315,8 @@ class IconRegistry:
             if dpg.does_item_exist(tag):
                 dpg.delete_item(tag)
         self._tags.clear()
+        registry = IconRegistry._shared_registry
+        if registry is not None and not IconRegistry._shared_tags:
+            IconRegistry._shared_registry = None
+            if dpg.does_item_exist(registry):
+                dpg.delete_item(registry)
