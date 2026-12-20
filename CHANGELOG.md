@@ -17,6 +17,10 @@ All notable changes to this project will be documented in this file.
   the same solid block, so a 153 KB archive with 1 GiB of zeros before a
   5-byte file took 5.2 s. A member with more than 512 MiB stored before it is
   now refused.
+- HTML, Markdown and Word previews in a narrow preview pane no longer lose
+  the right-hand part of the text. Chrome lays a page out at least 500 px
+  wide, so a narrower pane now gets a 500 px render scaled down to fit. The
+  20 px Windows overscan crop, which cut real content, is gone.
 
 ### Security
 
@@ -27,6 +31,19 @@ All notable changes to this project will be documented in this file.
   whose stored name is absolute or has a drive or UNC prefix (`/x`, `C:x`,
   `C:/x`, `//host/share/x`) are now refused before any path is built, in ZIP
   and 7z archives, and are no longer listed.
+- Safe-mode HTML previews now apply their Content-Security-Policy.
+  html2image wrapped every page in its own `<html><head><body>` template,
+  which moved the CSP `<meta>` into `<body>`, where Chrome ignores it, and
+  rendered the page in quirks mode. The page is now written to the render's
+  temporary folder exactly as prepared (UTF-8 with a byte order mark), and
+  Chrome loads that file.
+- The safe-mode HTML sanitizer no longer stalls on hostile markup. Deep
+  nesting, re-opened formatting tags, finely split text or content misplaced
+  in tables could keep the preview worker busy for minutes on a few hundred
+  KiB. Parsing now stops at fixed limits (20,000 tags, 100,000 character
+  references, 20,000 elements, 256 levels of nesting, plus text-copy and
+  table-placement budgets), and the preview shows "too complex for preview".
+  Sanitized output is unchanged.
 
 ## [1.0.0rc1] - 2026-11-23
 
