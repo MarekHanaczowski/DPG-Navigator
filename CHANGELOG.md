@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.0.0rc2] - 2026-12-21
+
+Second release candidate for 1.0.0. It fixes the findings of an audit of
+rc1: archive extraction, the safe HTML preview, the UI pump after a lost
+frame, the callback contract, preview resource limits, a crash in the font
+preview and textures left behind by previews. Some of the fixes are
+breaking; they are marked below. Until 1.0.0, only fixes for bugs found in
+this release candidate go in.
+
 ### Changed
 
 - `FileDialog.show()` after `destroy()` raises
