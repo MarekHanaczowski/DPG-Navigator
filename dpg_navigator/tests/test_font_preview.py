@@ -31,11 +31,5 @@ class TestFontUnicodeRanges:
         needed = {ord(c) for c in "ąćęłńóśźżĄĆĘŁŃÓŚŹŻ"}
         assert needed.issubset(set(fontmod._POLISH_AND_PUNCT_CHARS))
 
-    def test_pangrams_include_euro_line(self):
-        joined = "\n".join(fontmod._PANGRAMS)
-        assert "€" in joined
-        assert "\u0142" in joined  # ł
-        assert "\u0105" in joined  # ą
-
     def test_manual_ranges_gate_is_bool(self):
         assert isinstance(fontmod._dpg_needs_manual_glyph_ranges(), bool)

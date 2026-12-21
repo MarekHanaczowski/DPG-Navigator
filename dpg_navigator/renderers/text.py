@@ -79,11 +79,6 @@ class TextRenderer(BackgroundRenderer):
             dpg.add_text(text, wrap=0)
 
     def _render_binary_warning(self, entry: FileEntry, ctx: PreviewContext) -> None:
-        if ctx.temp_font is not None:
-            if dpg.does_item_exist(ctx.temp_font):
-                dpg.delete_item(ctx.temp_font)
-            ctx.temp_font = None
-
         dpg.delete_item(ctx.panel_id, children_only=True)
         tex_tag = f"_preview_tex_{ctx.config_tag}"
         if dpg.does_item_exist(tex_tag):
