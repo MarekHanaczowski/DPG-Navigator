@@ -134,7 +134,7 @@ The integrated preview panel renders files directly inside the dialog:
 - **CSV / TSV** — native DPG table with automatic delimiter detection via `csv.Sniffer`.
 - **Excel (.xlsx)** — read-only table display via openpyxl with sheet switching.
 - **SQLite (.db)** — read-only table browsing with table switching.
-- **Fonts (.ttf / .otf)** — live glyph preview with pangrams.
+- **Fonts (.ttf / .otf)** — sample text drawn in the font at four sizes (pangrams, digits, Polish diacritics, typographic punctuation). Needs Pillow (`[preview]` extra).
 - **Archives (.zip / .7z)** — file list with compression ratios; click a row to extract and preview.
 - **Source code** — monospace text preview (same encoding detection as other text files).
 - **XML** — pretty-printed via minidom.
@@ -147,7 +147,7 @@ Preview features are organized into installable extras:
 
 | Extra | Command | What it enables |
 |-------|---------|-----------------|
-| `preview` | `pip install dpg-navigator[preview]` | Pillow: more image formats (WebP, TIFF, ICO, ...) and faster large-image loading |
+| `preview` | `pip install dpg-navigator[preview]` | Pillow: more image formats (WebP, TIFF, ICO, ...), faster large-image loading, and font previews |
 | `pdf` | `pip install dpg-navigator[pdf]` | PDF page rendering |
 | `word` | `pip install dpg-navigator[word]` | Word document preview |
 | `pptx` | `pip install dpg-navigator[pptx]` | PowerPoint slide preview |

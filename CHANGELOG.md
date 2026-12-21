@@ -36,12 +36,24 @@ All notable changes to this project will be documented in this file.
   as `def on_select(selected_files: list[str]) -> None` (the README example)
   type-checks; mypy rejected it before. The `FileDialog` overloads also
   reject `FileDialog(config=cfg, modal=False)` and `FileDialog(on_select, cfg)`.
+- The font preview draws its sample text with Pillow (FreeType) into a
+  texture and loads in the background like the other previews. It no longer
+  loads the previewed file into DearPyGui as four fonts. Without Pillow the
+  panel says to install `dpg-navigator[preview]`.
 - Raised the minimum `openpyxl` to 3.0.6. Older releases use `numpy.float`,
   which numpy 1.24 (the declared minimum) removed, so with numpy installed
   `import openpyxl` failed and Excel previews were silently unavailable.
 
 ### Fixed
 
+- Leaving a font preview no longer crashes the application on DearPyGui
+  2.3. Deleting the preview's fonts from the font atlas crashed a later frame
+  in about half of the switches from one font preview to another, and
+  delaying the deletion by up to 10 frames only made it rarer. The preview
+  now creates no DearPyGui font (see Changed).
+- HTML, Markdown and Word previews no longer leave a texture registry behind
+  on every render and every pane resize. Their textures now go into the
+  preview panel's registry, which is deleted with the dialog.
 - Members of one archive no longer overwrite each other when extracted. All
   members shared one directory tree, so names that differ only in case
   (`xt_TCPMSS.c` and `xt_tcpmss.c`) were the same file on Windows and macOS,

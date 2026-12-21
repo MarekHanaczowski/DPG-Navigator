@@ -341,10 +341,11 @@ def _shrunk_rgba_float(image: Any, box_w: int, box_h: int) -> tuple[int, int, An
             image = image.convert("RGBA")
         image.thumbnail((box_w, box_h))
     rgba = image.convert("RGBA") if image.mode != "RGBA" else image
-    return _rgba_to_float(rgba)
+    return rgba_to_float(rgba)
 
 
-def _rgba_to_float(rgba: Any) -> tuple[int, int, Any]:
+def rgba_to_float(rgba: Any) -> tuple[int, int, Any]:
+    """``(width, height, pixels)`` of an RGBA Pillow image, pixels as float RGBA in 0..1."""
     import array
 
     width, height = rgba.size

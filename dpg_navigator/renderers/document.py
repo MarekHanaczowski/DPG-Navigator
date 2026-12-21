@@ -322,7 +322,7 @@ class DocumentRenderer(BackgroundRenderer):
         if not self._bind(entry, ctx):
             return
         if self._html is None:
-            self._html = HTMLRenderer(ctx.config_tag)
+            self._html = HTMLRenderer(ctx.config_tag, texture_registry=ctx.texture_registry())
         self._clear_for_html()
         dims = self._html_panel_size()
         if dims is None:

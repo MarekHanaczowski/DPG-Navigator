@@ -158,7 +158,6 @@ class PreviewPanel:
         self.ctx.on_show_error = self._show_preview_error
         self.ctx.run_in_background = self._run_in_background
         self.ctx.texture_registry = self._texture_registry
-        self.ctx.font_registry = self._font_registry
 
         # Background loading. ``_load_generation`` is bumped on the DPG thread
         # by every new request; a worker publishes a result only while its
@@ -290,15 +289,11 @@ class PreviewPanel:
                 dpg.delete_item(texture)
         self.ctx.pptx_textures.clear()
 
-    # ── Texture and font registries ────────────────────────────
+    # ── Texture registry ───────────────────────────────────────
 
     @property
     def _texture_registry_tag(self) -> str:
         return f"_preview_textures_{self._config_tag}"
-
-    @property
-    def _font_registry_tag(self) -> str:
-        return f"_preview_fonts_{self._config_tag}"
 
     def _texture_registry(self) -> int | str:
         """``ctx.texture_registry``: this panel's registry, made on first use (DPG thread)."""
@@ -307,20 +302,11 @@ class PreviewPanel:
             dpg.add_texture_registry(tag=tag)
         return tag
 
-    def _font_registry(self) -> int | str:
-        """``ctx.font_registry``: this panel's registry, made on first use (DPG thread)."""
-        tag = self._font_registry_tag
-        if not dpg.does_item_exist(tag):
-            dpg.add_font_registry(tag=tag)
-        return tag
-
     def _release_registries(self) -> None:
-        """Delete both registries and any texture or font still in them."""
+        """Delete the texture registry and any texture still in it."""
         self.ctx.image_cache = None
-        self.ctx.temp_font = None
-        for tag in (self._texture_registry_tag, self._font_registry_tag):
-            if dpg.does_item_exist(tag):
-                dpg.delete_item(tag)
+        if dpg.does_item_exist(self._texture_registry_tag):
+            dpg.delete_item(self._texture_registry_tag)
 
     def _show_preview_error(self, message: str, detail: str) -> None:
         self.clear()
@@ -600,8 +586,8 @@ class PreviewPanel:
         """Release preview resources during :meth:`FileDialog.destroy`.
 
         Registries are root items, so deleting the dialog window would not
-        free them: the panel's texture and font registries go here, with
-        any texture or font still in them.
+        free them: the panel's texture registry goes here, with any texture
+        still in it.
         """
         self.shutdown()
         self._release_registries()

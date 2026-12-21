@@ -1,7 +1,8 @@
-"""Font preview renderer — live glyph sample via DPG with Unicode ranges.
+"""Font preview renderer and the public ``load_font_with_unicode`` helper.
 
-Loads .ttf/.otf into DearPyGui with Latin + Latin Extended-A (Polish diacritics)
-and common punctuation so pangrams render with real glyphs, not tofu boxes.
+The preview draws its sample with Pillow into a texture (``_preview_font``)
+and never loads the previewed file into DearPyGui. ``load_font_with_unicode``
+is for host applications that load their own UI font once, at start-up.
 """
 
 from __future__ import annotations
@@ -10,27 +11,10 @@ from typing import Any
 
 import dearpygui.dearpygui as dpg  # type: ignore[import-untyped]
 
+from .._preview_font import FONT_SAMPLE_LINES, FontSample, font_sample_available, render_font_sample
 from .._preview_limits import FONT_PREVIEW_MAX_BYTES, exceeds_bytes, font_magic_ok
 from .._types import FileEntry
-from ._base import BaseRenderer, PreviewContext
-
-# Built with \u escapes so the file encoding cannot corrupt Polish samples.
-_PANGRAMS = (
-    "The quick brown fox jumps over the lazy dog.",
-    "0123456789 !@#$%&*()[]{}.,;:?'\"",
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
-    "abcdefghijklmnopqrstuvwxyz",
-    # Zazółć gęślą jaźń — ĄĆĘŁŃÓŚŹŻ ąćęłńóśźż
-    (
-        "Zaz\u00f3\u0142\u0107 g\u0119\u015bl\u0105 ja\u017a\u0144"
-        " \u2014 \u0104\u0106\u0118\u0141\u0143\u00d3\u015a\u0179\u017b"
-        " \u0105\u0107\u0119\u0142\u0144\u00f3\u015b\u017a\u017c"
-    ),
-    # Euro €  •  en–dash  — em—dash  … ellipsis
-    "Euro \u20ac  \u2022  en\u2013dash  \u2014 em\u2014dash  \u2026 ellipsis",
-)
-
-_FONT_SIZES = (16, 24, 36, 48)
+from ._base import BackgroundRenderer, PreviewContext, PreviewFinish, PreviewJob, error_finish, run_preview_job
 
 _LATIN_EXTENDED_A = (0x0100, 0x017F)
 _LATIN_1_SUPPLEMENT = (0x00A0, 0x00FF)
@@ -107,7 +91,7 @@ def _register_unicode_ranges() -> None:
 
 def polish_sample_text() -> str:
     """Return the Polish pangram used in the preview (for tests)."""
-    return _PANGRAMS[4]
+    return FONT_SAMPLE_LINES[4]
 
 
 def load_font_with_unicode(path: str, size: float | int) -> Any:
@@ -124,85 +108,94 @@ def load_font_with_unicode(path: str, size: float | int) -> Any:
     return font_id
 
 
-class FontRenderer(BaseRenderer):
-    """Preview a .ttf/.otf by loading it into DPG and drawing sample text."""
+class FontRenderer(BackgroundRenderer):
+    """Preview a .ttf/.otf as sample text drawn by Pillow into a texture.
+
+    The file is never loaded into DearPyGui: creating and deleting DearPyGui
+    fonts per preview crashed DearPyGui 2.3 (see ``_preview_font``). The
+    worker checks the file and draws the sample; the finish step only
+    uploads the texture, which goes into the panel's texture registry.
+    """
+
+    _SAMPLE_PADDING = 24
+    """Pane width the sample leaves free (child window padding, scrollbar)."""
+
+    _DEFAULT_SAMPLE_WIDTH = 600
 
     def __init__(self) -> None:
-        self._font_ids: list[Any] = []
+        self._texture: int | str | None = None
+
+    def prepare(self, entry: FileEntry, ctx: PreviewContext) -> PreviewJob:
+        """Read the pane width (DPG thread) and return the worker job."""
+        width = self._sample_width(ctx)
+        path = entry.full_path
+
+        def job() -> PreviewFinish:
+            if exceeds_bytes(path, FONT_PREVIEW_MAX_BYTES):
+                return error_finish(ctx, "Font preview failed", "File too large for preview")
+            if not font_magic_ok(path):
+                return error_finish(ctx, "Font preview failed", "Unrecognized font format")
+            if not font_sample_available():
+                return lambda: self._show_notice(entry, ctx)
+            try:
+                sample = render_font_sample(path, width)
+            except Exception as exc:
+                return error_finish(ctx, "Font preview failed", str(exc) or type(exc).__name__)
+            return lambda: self._show(entry, ctx, sample)
+
+        return job
 
     def render(self, entry: FileEntry, ctx: PreviewContext) -> None:
-        """Load the selected font at several sizes and render Unicode samples."""
-        self.clear()
-        if not ctx.panel_id:
-            return
+        """Synchronous path: run the job and its finish step here."""
+        run_preview_job(self.prepare(entry, ctx))
 
+    def _sample_width(self, ctx: PreviewContext) -> int:
+        if not ctx.panel_id:
+            return self._DEFAULT_SAMPLE_WIDTH
+        try:
+            pane_width = int(dpg.get_item_rect_size(ctx.panel_id)[0])
+        except Exception:
+            return self._DEFAULT_SAMPLE_WIDTH
+        if pane_width <= self._SAMPLE_PADDING:
+            return self._DEFAULT_SAMPLE_WIDTH
+        return pane_width - self._SAMPLE_PADDING
+
+    def _header(self, entry: FileEntry, ctx: PreviewContext) -> None:
         dpg.delete_item(ctx.panel_id, children_only=True)
-        dpg.add_text(
-            entry.name,
-            color=[180, 180, 255],
-            parent=ctx.panel_id,
-        )
+        self._delete_texture()
+        dpg.add_text(entry.name, color=[180, 180, 255], parent=ctx.panel_id)
         dpg.add_separator(parent=ctx.panel_id)
 
-        if exceeds_bytes(entry.full_path, FONT_PREVIEW_MAX_BYTES):
-            ctx.show_error("Font preview failed", "File too large for preview")
+    def _show(self, entry: FileEntry, ctx: PreviewContext, sample: FontSample) -> None:
+        """Finish: upload the sample texture and show it in a scrolling pane."""
+        if not ctx.panel_id:
             return
-        if not font_magic_ok(entry.full_path):
-            ctx.show_error("Font preview failed", "Unrecognized font format")
+        self._header(entry, ctx)
+        self._texture = dpg.add_static_texture(
+            width=sample.width,
+            height=sample.height,
+            default_value=sample.pixels,
+            parent=ctx.texture_registry(),
+        )
+        with dpg.child_window(parent=ctx.panel_id, height=-1, width=-1, horizontal_scrollbar=True):
+            dpg.add_image(self._texture)
+            if sample.truncated:
+                dpg.add_text("(sample cut to fit the preview)", color=[128, 128, 128])
+
+    def _show_notice(self, entry: FileEntry, ctx: PreviewContext) -> None:
+        """Finish without Pillow: say what the sample needs."""
+        if not ctx.panel_id:
             return
+        self._header(entry, ctx)
+        dpg.add_text("Font samples need Pillow.", color=[200, 200, 200], parent=ctx.panel_id)
+        dpg.add_text("pip install dpg-navigator[preview]", color=[150, 150, 150], parent=ctx.panel_id)
 
-        try:
-            # Load into the panel's font registry: a ``with dpg.font_registry()``
-            # block would add a root registry per preview that nothing deletes.
-            registry = ctx.font_registry()
-            if registry:
-                dpg.push_container_stack(registry)
-            try:
-                for size in _FONT_SIZES:
-                    self._font_ids.append(load_font_with_unicode(entry.full_path, size))
-            finally:
-                if registry:
-                    dpg.pop_container_stack()
-        except Exception as exc:
-            ctx.show_error("Font preview failed", str(exc))
-            self.clear()
-            return
-
-        if not self._font_ids:
-            ctx.show_error("Font preview failed", "No font sizes loaded.")
-            return
-
-        if ctx.temp_font is not None and dpg.does_item_exist(ctx.temp_font):
-            try:
-                dpg.delete_item(ctx.temp_font)
-            except Exception:
-                pass
-        ctx.temp_font = self._font_ids[0]
-
-        with dpg.child_window(parent=ctx.panel_id, height=-1, width=-1):
-            for font_id, size in zip(self._font_ids, _FONT_SIZES, strict=False):
-                # Bind the whole block so every line uses the preview face
-                # (per-item bind is flaky when the default atlas lacks glyphs).
-                with dpg.group() as block:
-                    dpg.add_text(f"-- {size}px --", color=[128, 128, 128])
-                    for line in _PANGRAMS:
-                        dpg.add_text(line, wrap=0)
-                    dpg.add_spacer(height=8)
-                try:
-                    dpg.bind_item_font(block, font_id)
-                except Exception:
-                    for child in dpg.get_item_children(block, 1) or []:
-                        try:
-                            dpg.bind_item_font(child, font_id)
-                        except Exception:
-                            pass
+    def _delete_texture(self) -> None:
+        texture = self._texture
+        self._texture = None
+        if texture is not None and dpg.does_item_exist(texture):
+            dpg.delete_item(texture)
 
     def clear(self) -> None:
-        """Delete fonts created for the current font preview."""
-        for font_id in self._font_ids:
-            if dpg.does_item_exist(font_id):
-                try:
-                    dpg.delete_item(font_id)
-                except Exception:
-                    pass
-        self._font_ids.clear()
+        """Delete the sample texture (the panel has removed the image already)."""
+        self._delete_texture()

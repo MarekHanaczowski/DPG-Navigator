@@ -1075,8 +1075,12 @@ class HTMLRenderer:
     _poll_armed: bool = False
     """Outcome of the last arming attempt. Never trusted to skip arming."""
 
-    def __init__(self, config_tag: str) -> None:
+    def __init__(self, config_tag: str, *, texture_registry: int | str | None = None) -> None:
         self._config_tag = config_tag
+        # Parent of the raw texture. Without one the renderer makes its own
+        # registry and deletes it in close().
+        self._texture_registry = texture_registry
+        self._own_registry: int | str | None = None
         self._current_path: str = ""
         self._html_content: str = ""
         self._trusted: bool = False
@@ -1399,6 +1403,10 @@ class HTMLRenderer:
         self._tex_buffer = None
         self._buf_ptr = None
         self._viewport_buf = None
+        own_registry = self._own_registry
+        self._own_registry = None
+        if own_registry is not None and dpg.does_item_exist(own_registry):
+            dpg.delete_item(own_registry)
 
         self._full_array = None
         self._full_w = 0
@@ -1432,6 +1440,14 @@ class HTMLRenderer:
         _chrome_executable_cache = None
 
     # ── Texture management ────────────────────────────────────
+
+    def _texture_parent(self) -> int | str:
+        """The registry the raw texture goes in (DearPyGui thread)."""
+        if self._texture_registry is not None:
+            return self._texture_registry
+        if self._own_registry is None or not dpg.does_item_exist(self._own_registry):
+            self._own_registry = dpg.add_texture_registry()
+        return self._own_registry
 
     def _recreate_texture(self, w: int, h: int) -> None:
         """Create or recreate the raw_texture and pre-allocated viewport buffer."""
@@ -1469,13 +1485,13 @@ class HTMLRenderer:
             self._viewport_buf.nbytes,
         )
 
-        with dpg.texture_registry():
-            self._tex_id = dpg.add_raw_texture(
-                self._tex_w,
-                self._tex_h,
-                self._tex_buffer,
-                format=dpg.mvFormat_Float_rgba,
-            )
+        self._tex_id = dpg.add_raw_texture(
+            self._tex_w,
+            self._tex_h,
+            self._tex_buffer,
+            format=dpg.mvFormat_Float_rgba,
+            parent=self._texture_parent(),
+        )
         self._tex_exists = True
 
     # ── Chrome screenshot ─────────────────────────────────────

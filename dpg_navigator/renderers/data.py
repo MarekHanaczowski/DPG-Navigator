@@ -174,10 +174,6 @@ class DataRenderer(TableRenderMixin, BackgroundRenderer):
         """Show a 'binary file' notice in the panel (no text preview available)."""
         if not self._bind(entry, ctx):
             return
-        if ctx.temp_font is not None:
-            if dpg.does_item_exist(ctx.temp_font):
-                dpg.delete_item(ctx.temp_font)
-            ctx.temp_font = None
         dpg.delete_item(ctx.panel_id, children_only=True)
         tex_tag = f"_preview_tex_{ctx.config_tag}"
         if dpg.does_item_exist(tex_tag):

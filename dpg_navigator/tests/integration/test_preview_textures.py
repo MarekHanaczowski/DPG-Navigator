@@ -1,8 +1,9 @@
-"""Preview textures, fonts and registries are freed with the dialog (audit B-3).
+"""Preview textures and registries are freed with the dialog (audit B-3).
 
 Opt-in (``DPG_INTEGRATION=1``). Registries are root items, so deleting the
 dialog window never freed them: every image, font, PDF or PowerPoint preview
-added a texture or font registry that outlived ``FileDialog.destroy()``.
+added a texture or font registry that outlived ``FileDialog.destroy()``. The
+font preview now shows a texture and creates no DearPyGui font at all.
 """
 
 from __future__ import annotations
@@ -16,7 +17,10 @@ import dearpygui.dearpygui as dpg
 import pytest
 
 from dpg_navigator._pdf import pdf_available
+from dpg_navigator._preview_font import font_sample_available
 from dpg_navigator._preview_presentation import presentation_available
+from dpg_navigator._preview_registry import PreviewKind
+from dpg_navigator.renderers.font import FontRenderer
 
 from .dpg_harness import entry_named, make_dialog, pump, show_preview
 
@@ -92,16 +96,12 @@ def _write_texture_previews(tmp_path) -> list[str]:
 class TestPreviewResourcesAreFreed:
     def test_previews_leave_no_texture_font_or_registry_after_destroy(self, dpg_viewport, tmp_path):
         pytest.importorskip("PIL.Image")
-        names = [*_write_texture_previews(tmp_path)] * 2  # twice: re-showing must not add registries
+        names = _write_texture_previews(tmp_path)
         font = _system_font()
         if font is not None:
-            # Last, and once: DearPyGui 2.3 can crash on the next frame when
-            # fonts are deleted and a texture or a font is created in the same
-            # frame, which is what leaving a font preview for another preview
-            # does. Here only destroy() deletes the fonts. (Known issue, not
-            # what this test is about.)
             shutil.copyfile(font, tmp_path / "sample.ttf")
             names.append("sample.ttf")
+        names *= 2  # twice: re-showing must not add registries
         before = _resources()
 
         dialog = make_dialog(tmp_path)
@@ -114,8 +114,9 @@ class TestPreviewResourcesAreFreed:
 
             created = {item: kind for item, kind in _resources().items() if item not in before}
             registries = sorted(kind for kind in created.values() if kind in _REGISTRY_TYPES)
-            # The panel's two registries and, at most, the shared icon registry.
-            assert registries.count("mvAppItemType::mvFontRegistry") <= 1, registries
+            # The panel's registry and, at most, the shared icon registry.
+            assert "mvAppItemType::mvFontRegistry" not in registries, registries
+            assert "mvAppItemType::mvFont" not in created.values()
             assert registries.count("mvAppItemType::mvTextureRegistry") <= 2, registries
             assert dpg.does_item_exist(f"_preview_textures_{dialog.tag}")
         finally:
@@ -145,6 +146,47 @@ class TestPreviewResourcesAreFreed:
             dialog._preview.update(entry_named(dialog, "folder"))
             pump(2)
             assert not dpg.does_item_exist(texture)
+        finally:
+            dialog.destroy()
+            pump()
+
+
+class TestFontPreviews:
+    def test_switching_font_previews_frame_by_frame_creates_no_font(self, dpg_viewport, tmp_path):
+        """DearPyGui 2.3 crashed when a font preview's fonts were deleted near
+        the next one's creation (about half of the font-to-font switches). The
+        preview now draws the sample into a texture and loads no font."""
+        if not font_sample_available():
+            pytest.skip("Pillow with FreeType is not installed")
+        font = _system_font()
+        if font is None:
+            pytest.skip("no system font to preview")
+        for name in ("a.ttf", "b.ttf", "c.ttf"):
+            shutil.copyfile(font, tmp_path / name)
+        (tmp_path / "note.txt").write_text("plain text", encoding="utf-8")
+        before = _resources()
+
+        dialog = make_dialog(tmp_path)
+        try:
+            dialog.show()
+            pump()
+            # One frame each: most loads are replaced before they finish.
+            for name in ("a.ttf", "b.ttf", "a.ttf", "note.txt", "c.ttf", "b.ttf", "note.txt", "a.ttf"):
+                dialog._preview.update(entry_named(dialog, name))
+                pump(1)
+            show_preview(dialog, entry_named(dialog, "c.ttf"))
+            pump(2)
+
+            renderer = dialog._preview._renderers[PreviewKind.FONT]
+            assert isinstance(renderer, FontRenderer)
+            texture = renderer._texture
+            assert texture is not None and dpg.does_item_exist(texture)
+            assert dpg.get_item_parent(texture) == f"_preview_textures_{dialog.tag}"
+            created = {item: kind for item, kind in _resources().items() if item not in before}
+            assert "mvAppItemType::mvFont" not in created.values()
+            assert "mvAppItemType::mvFontRegistry" not in created.values()
+            # Only the shown sample is left in the panel; the earlier ones were deleted.
+            assert dpg.get_item_children(f"_preview_textures_{dialog.tag}", 1) == [texture]
         finally:
             dialog.destroy()
             pump()
