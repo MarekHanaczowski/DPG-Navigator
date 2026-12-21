@@ -181,12 +181,14 @@ class TestFontPreviews:
             assert isinstance(renderer, FontRenderer)
             texture = renderer._texture
             assert texture is not None and dpg.does_item_exist(texture)
-            assert dpg.get_item_parent(texture) == f"_preview_textures_{dialog.tag}"
+            registry = dpg.get_alias_id(f"_preview_textures_{dialog.tag}")
+            parent = dpg.get_item_parent(texture)  # an id on DearPyGui 2.2, the alias on 2.3
+            assert (dpg.get_alias_id(parent) if isinstance(parent, str) else parent) == registry
             created = {item: kind for item, kind in _resources().items() if item not in before}
             assert "mvAppItemType::mvFont" not in created.values()
             assert "mvAppItemType::mvFontRegistry" not in created.values()
             # Only the shown sample is left in the panel; the earlier ones were deleted.
-            assert dpg.get_item_children(f"_preview_textures_{dialog.tag}", 1) == [texture]
+            assert dpg.get_item_children(registry, 1) == [texture]
         finally:
             dialog.destroy()
             pump()
